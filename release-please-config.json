@@ -10,6 +10,11 @@
         {
           "type": "generic",
           "path": "src-tauri/Cargo.toml"
+        },
+        {
+          "type": "toml",
+          "path": "src-tauri/Cargo.lock",
+          "jsonpath": "$.package[?(@.name=='swaloka-profiles')].version"
         }
       ]
     }
