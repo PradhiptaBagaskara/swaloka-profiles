@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import FilterPopover from "$lib/components/FilterPopover.svelte";
@@ -77,6 +78,14 @@
     if (id) {
       void load(id);
     }
+  });
+
+  onMount(() => {
+    const refreshOnFocus = () => {
+      if (profileId) void reload();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    return () => window.removeEventListener("focus", refreshOnFocus);
   });
 
   async function saveField(field: ProfileFieldValue) {

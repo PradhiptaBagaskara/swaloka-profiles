@@ -1093,6 +1093,49 @@ fn escape_like(token: &str) -> String {
         .replace('_', "\\_")
 }
 
+pub fn update_profile_metadata(
+    conn: &Connection,
+    id: &str,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> Result<bool, String> {
+    let current: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT name, email FROM profiles WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some((current_name, current_email)) = current else {
+        return Ok(false);
+    };
+    let next_name = name.map(str::trim).filter(|value| !value.is_empty());
+    let next_email = email.map(str::trim).filter(|value| !value.is_empty());
+    let mut changed = false;
+    if let Some(next_name) = next_name {
+        if next_name != current_name {
+            conn.execute(
+                "UPDATE profiles SET name = ?2 WHERE id = ?1",
+                params![id, next_name],
+            )
+            .map_err(err)?;
+            changed = true;
+        }
+    }
+    if let Some(next_email) = next_email {
+        if current_email.as_deref() != Some(next_email) {
+            conn.execute(
+                "UPDATE profiles SET email = ?2 WHERE id = ?1",
+                params![id, next_email],
+            )
+            .map_err(err)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 pub fn list_profiles(
     conn: &Connection,
     filter: &ProfileFilter,

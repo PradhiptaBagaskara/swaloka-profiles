@@ -1,6 +1,6 @@
 use crate::db;
 use crate::models::{ChromeProfileCandidate, ImportOutcome, ProfileSummary};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::fs;
@@ -152,6 +152,85 @@ pub fn extract_metadata(
 
     let email = info_email.or(prefs_email).or(prefs_profile_email);
     (name, email)
+}
+
+fn extract_sync_metadata(
+    info: Option<&Value>,
+    prefs: Option<&Value>,
+) -> (Option<String>, Option<String>) {
+    let name = non_empty_str(info.and_then(|v| v.get("name")))
+        .or_else(|| non_empty_str(prefs.and_then(|v| v.pointer("/profile/name"))));
+
+    let prefs_email = prefs
+        .and_then(|v| v.get("account_info"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|item| non_empty_str(item.get("email")))
+                .filter(|email| email.contains('@'))
+        });
+    let info_email = non_empty_str(info.and_then(|v| v.get("user_name")))
+        .filter(|email| email.contains('@'));
+    let prefs_profile_email = prefs
+        .and_then(|v| v.pointer("/profile/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| value.contains('@'))
+        .map(ToString::to_string);
+
+    let email = prefs_email.or(info_email).or(prefs_profile_email);
+    (name, email)
+}
+
+pub fn sync_profile_metadata(
+    conn: &Connection,
+    data_root: &Path,
+    profile_id: &str,
+) -> Result<bool, String> {
+    let data_dir: Option<String> = conn
+        .query_row(
+            "SELECT data_dir FROM profiles WHERE id = ?1",
+            [profile_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(data_dir) = data_dir else {
+        return Ok(false);
+    };
+    let profile_dir = data_root.join(&data_dir);
+    let local_state = read_json(&profile_dir.join("Local State"));
+    let info = local_state
+        .as_ref()
+        .and_then(|v| v.pointer("/profile/info_cache"))
+        .and_then(|v| v.get("Default"));
+    let prefs = read_json(&profile_dir.join("Default").join("Preferences"));
+    let (name, email) = extract_sync_metadata(info, prefs.as_ref());
+    if name.is_none() && email.is_none() {
+        return Ok(false);
+    }
+    db::update_profile_metadata(conn, profile_id, name.as_deref(), email.as_deref())
+}
+
+pub fn sync_all_profile_metadata(
+    conn: &Connection,
+    data_root: &Path,
+) -> Result<(), String> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM profiles").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    for id in ids {
+        let _ = sync_profile_metadata(conn, data_root, &id);
+    }
+    Ok(())
 }
 
 fn chrome_read_error(path: &Path, error: &std::io::Error) -> String {
@@ -968,4 +1047,77 @@ mod tests {
         let detail = db::get_profile(&conn, &id).unwrap();
         assert_eq!(detail.profile.name, "Work");
     }
+    #[test]
+    fn sync_profile_metadata_only_updates_present_non_empty_values() {
+        let temp = TempDir::new("sync-metadata");
+        let profiles_root = temp.path().join("profiles");
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_schema(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let created = create_profile(
+            &db,
+            &profiles_root,
+            "Nama Awal",
+            Some("random@example.com"),
+        )
+        .unwrap();
+        let profile_dir = temp.path().join(&created.data_dir);
+
+        let conn = db.lock().unwrap();
+        let mut local_state: Value = serde_json::from_str(
+            &fs::read_to_string(profile_dir.join("Local State")).unwrap(),
+        )
+        .unwrap();
+        local_state["profile"]["info_cache"]["Default"]["name"] = json!("");
+        local_state["profile"]["info_cache"]["Default"]["user_name"] = json!("");
+        fs::write(
+            profile_dir.join("Local State"),
+            serde_json::to_string(&local_state).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("Default").join("Preferences"),
+            json!({ "profile": { "name": "" }, "account_info": [] }).to_string(),
+        )
+        .unwrap();
+
+        assert!(!sync_profile_metadata(&conn, temp.path(), &created.id).unwrap());
+        let detail = db::get_profile(&conn, &created.id).unwrap();
+        assert_eq!(detail.profile.name, "Nama Awal");
+        assert_eq!(detail.profile.email.as_deref(), Some("random@example.com"));
+
+        local_state["profile"]["info_cache"]["Default"]["name"] = json!("Chrome Baru");
+        fs::write(
+            profile_dir.join("Local State"),
+            serde_json::to_string(&local_state).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("Default").join("Preferences"),
+            json!({ "account_info": [{ "email": "real@gmail.com" }] }).to_string(),
+        )
+        .unwrap();
+        assert!(sync_profile_metadata(&conn, temp.path(), &created.id).unwrap());
+        let detail = db::get_profile(&conn, &created.id).unwrap();
+        assert_eq!(detail.profile.name, "Chrome Baru");
+        assert_eq!(detail.profile.email.as_deref(), Some("real@gmail.com"));
+
+        fs::write(
+            profile_dir.join("Default").join("Preferences"),
+            json!({ "profile": { "name": "" }, "account_info": [] }).to_string(),
+        )
+        .unwrap();
+        local_state["profile"]["info_cache"]["Default"]["name"] = json!("");
+        local_state["profile"]["info_cache"]["Default"]["user_name"] = json!("");
+        fs::write(
+            profile_dir.join("Local State"),
+            serde_json::to_string(&local_state).unwrap(),
+        )
+        .unwrap();
+        assert!(!sync_profile_metadata(&conn, temp.path(), &created.id).unwrap());
+        let detail = db::get_profile(&conn, &created.id).unwrap();
+        assert_eq!(detail.profile.name, "Chrome Baru");
+        assert_eq!(detail.profile.email.as_deref(), Some("real@gmail.com"));
+    }
+
 }

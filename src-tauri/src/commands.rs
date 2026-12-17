@@ -80,12 +80,14 @@ pub fn list_profiles(
     filter: ProfileFilter,
 ) -> Result<Vec<ProfileSummary>, String> {
     let conn = lock(&state)?;
+    let _ = chrome::sync_all_profile_metadata(&conn, &state.data_root);
     db::list_profiles(&conn, &filter)
 }
 
 #[tauri::command]
 pub fn get_profile(state: State<'_, AppState>, id: String) -> Result<ProfileDetail, String> {
     let conn = lock(&state)?;
+    let _ = chrome::sync_profile_metadata(&conn, &state.data_root, &id);
     db::get_profile(&conn, &id)
 }
 
