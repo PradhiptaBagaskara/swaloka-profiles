@@ -6,8 +6,9 @@ name: Release
 #                     Conventional Commits. Saat PR itu di-merge, tag `v<versi>`
 #                     + GitHub Release dibuat, lalu installer di ketiga platform
 #                     dibangun dan dilampirkan ke release tersebut.
-# - workflow_dispatch: build saja (tanpa publikasi); hasilnya artifact di run
-#                     tersebut.
+# - workflow_dispatch: build installer (dengan tag_name opsional). Jika
+#                     publish=true dan tag_name diisi, hasil build dipublikasikan
+#                     ulang ke GitHub Release tag tersebut (termasuk latest.json).
 #
 # Versi sepenuhnya milik Release Please: ia menaikkan version di package.json
 # dan src-tauri/Cargo.toml (via extra-files) di Release PR, dan tauri.conf.json
@@ -20,6 +21,16 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag rilis yang akan dibangun/dipublikasikan (mis. v0.3.0); kosong = build saja"
+        required: false
+        type: string
+      publish:
+        description: "Publikasikan hasil build ke GitHub Release tag tersebut"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -55,6 +66,7 @@ jobs:
       version: ${{ steps.detect.outputs.version }}
       tag_name: ${{ steps.detect.outputs.tag_name }}
       publish: ${{ steps.detect.outputs.publish }}
+      build: ${{ steps.detect.outputs.build }}
     steps:
       - name: Baca status rilis
         id: detect
@@ -63,18 +75,38 @@ jobs:
           RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
           RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
+          DISPATCH_TAG: ${{ inputs.tag_name }}
+          DISPATCH_PUBLISH: ${{ inputs.publish }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$(echo "${DISPATCH_TAG:-}" | tr -d '[:space:]')"
+            build="true"
+            if [ -n "$tag" ]; then
+              version="${tag#v}"
+              publish="${DISPATCH_PUBLISH:-false}"
+            else
+              version=""
+              tag=""
+              publish="false"
+            fi
+          else
+            version="$RELEASE_VERSION"
+            tag="$RELEASE_TAG"
+            publish="${RELEASE_CREATED:-false}"
+            build="${RELEASE_CREATED:-false}"
+          fi
           {
-            echo "version=$RELEASE_VERSION"
-            echo "tag_name=$RELEASE_TAG"
-            echo "publish=$RELEASE_CREATED"
+            echo "version=$version"
+            echo "tag_name=$tag"
+            echo "publish=$publish"
+            echo "build=$build"
           } >> "$GITHUB_OUTPUT"
-          echo "Versi: ${RELEASE_VERSION:-<none>} | tag=${RELEASE_TAG:-<none>} | publish=${RELEASE_CREATED:-false}"
+          echo "Versi: ${version:-<none>} | tag=${tag:-<none>} | build=${build:-false} | publish=${publish:-false}"
 
   build-macos:
     name: macOS
     needs: version
-    if: ${{ needs.version.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: needs.version.outputs.build == 'true'
     uses: ./.github/workflows/build-macos.yml
     secrets: inherit
     with:
@@ -83,7 +115,7 @@ jobs:
   build-windows:
     name: Windows
     needs: version
-    if: ${{ needs.version.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: needs.version.outputs.build == 'true'
     uses: ./.github/workflows/build-windows.yml
     secrets: inherit
     with:
@@ -92,7 +124,7 @@ jobs:
   build-linux:
     name: Linux
     needs: version
-    if: ${{ needs.version.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: needs.version.outputs.build == 'true'
     uses: ./.github/workflows/build-linux.yml
     secrets: inherit
     with:
@@ -101,7 +133,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [version, build-macos, build-windows, build-linux]
-    if: ${{ needs.version.outputs.publish == 'true' }}
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
