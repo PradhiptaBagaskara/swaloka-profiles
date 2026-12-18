@@ -106,7 +106,7 @@ jobs:
   build-macos:
     name: macOS
     needs: version
-    if: needs.version.outputs.build == 'true'
+    if: ${{ needs.version.outputs.build == 'true' }}
     uses: ./.github/workflows/build-macos.yml
     secrets: inherit
     with:
@@ -115,7 +115,7 @@ jobs:
   build-windows:
     name: Windows
     needs: version
-    if: needs.version.outputs.build == 'true'
+    if: ${{ needs.version.outputs.build == 'true' }}
     uses: ./.github/workflows/build-windows.yml
     secrets: inherit
     with:
@@ -124,7 +124,7 @@ jobs:
   build-linux:
     name: Linux
     needs: version
-    if: needs.version.outputs.build == 'true'
+    if: ${{ needs.version.outputs.build == 'true' }}
     uses: ./.github/workflows/build-linux.yml
     secrets: inherit
     with:
@@ -133,7 +133,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [version, build-macos, build-windows, build-linux]
-    if: needs.version.outputs.publish == 'true'
+    if: ${{ needs.version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
