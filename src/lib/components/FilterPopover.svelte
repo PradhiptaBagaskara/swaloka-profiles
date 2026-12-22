@@ -10,7 +10,6 @@
     onClose,
     countUnit = "profil",
     ariaLabel = "Filter profil",
-    manageHref = "/attributes",
   }: {
     facets: FilterFacet[];
     selectedFilters: { fieldId: number; value: string }[];
@@ -19,7 +18,6 @@
     onClose: () => void;
     countUnit?: string;
     ariaLabel?: string;
-    manageHref?: string;
   } = $props();
 
   let search = $state("");
@@ -87,7 +85,6 @@
     {#if filteredFacets.length === 0}
       <div class="filter-popover-empty">
         <p>{search.trim() ? "Tidak ada filter yang cocok." : "Belum ada pilihan filter."}</p>
-        <a href={manageHref} onclick={onClose}>Kelola atribut</a>
       </div>
     {:else}
       {#each filteredFacets as facet (facet.fieldId)}
@@ -142,9 +139,6 @@
           {/if}
         </div>
       {/each}
-      <div class="filter-popover-footer">
-        <a href={manageHref} onclick={onClose}>Kelola atribut</a>
-      </div>
     {/if}
   </div>
 </div>

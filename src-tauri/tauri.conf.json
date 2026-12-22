@@ -36,7 +36,7 @@
     ],
     "createUpdaterArtifacts": true,
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "Swaloka Profiles Dev"
     }
   },
   "plugins": {

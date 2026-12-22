@@ -6,7 +6,7 @@ export interface ChannelFilterSelection {
 }
 
 function cellValue(row: ChannelRow, fieldId: number): string {
-  return row.cells.find((cell) => cell.fieldId === fieldId)?.value ?? "";
+  return row.attributes.find((cell) => cell.fieldId === fieldId)?.value ?? "";
 }
 
 function parseMultiValue(value: string): string[] {
@@ -34,6 +34,7 @@ function rowValuesForField(fieldType: KvFieldType, raw: string): string[] {
   switch (fieldType) {
     case "option":
     case "str":
+    case "password":
     case "angka":
     case "date":
     case "datetime": {
@@ -85,6 +86,7 @@ export function buildChannelFacets(fields: KvField[], rows: ChannelRow[]): Filte
       }
     } else if (
       field.fieldType === "str" ||
+      field.fieldType === "password" ||
       field.fieldType === "angka" ||
       field.fieldType === "date" ||
       field.fieldType === "datetime"
@@ -164,5 +166,9 @@ export function filterChannelRows(
 export function channelRowMatchesSearch(row: ChannelRow, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
-  return row.cells.some((cell) => cell.value.toLowerCase().includes(needle));
+  return (
+    row.name.toLowerCase().includes(needle) ||
+    row.url.toLowerCase().includes(needle) ||
+    row.attributes.some((cell) => cell.value.toLowerCase().includes(needle))
+  );
 }

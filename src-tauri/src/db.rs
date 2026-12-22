@@ -5,6 +5,7 @@ use crate::models::{
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BUILTIN_FIELDS: [(&str, &str, &str, &str); 2] = [
@@ -12,8 +13,9 @@ const BUILTIN_FIELDS: [(&str, &str, &str, &str); 2] = [
     ("channel_name", "Nama Channel", "str", "channel"),
 ];
 
-const KV_FIELD_TYPES: [&str; 8] = [
+const KV_FIELD_TYPES: [&str; 9] = [
     "str",
+    "password",
     "angka",
     "date",
     "datetime",
@@ -27,6 +29,7 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+#[cfg(test)]
 fn unique_err<E: std::fmt::Display>(e: E, friendly: &str) -> String {
     let text = e.to_string();
     if text.contains("UNIQUE constraint failed") {
@@ -136,6 +139,220 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         migrate_channel_scope_from_table_columns(conn)?;
     }
     migrate_legacy_master_channel(conn)?;
+    migrate_cloud_sync(conn)?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    if !column_exists(conn, table, column)? {
+        conn.execute(&format!("ALTER TABLE {} ADD COLUMN {}", table, definition), [])
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
+fn migrate_cloud_sync(conn: &Connection) -> Result<(), String> {
+    ensure_column(conn, "profiles", "cloud_profile_id", "cloud_profile_id TEXT")?;
+    ensure_column(conn, "profiles", "account_key", "account_key TEXT")?;
+    ensure_column(conn, "profiles", "device_id", "device_id TEXT")?;
+    ensure_column(
+        conn,
+        "profiles",
+        "cloud_revision",
+        "cloud_revision INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "profiles",
+        "sync_state",
+        "sync_state TEXT NOT NULL DEFAULT 'synced'",
+    )?;
+    ensure_column(
+        conn,
+        "kv_fields",
+        "sync_state",
+        "sync_state TEXT NOT NULL DEFAULT 'synced'",
+    )?;
+    ensure_column(
+        conn,
+        "channel_rows",
+        "sync_state",
+        "sync_state TEXT NOT NULL DEFAULT 'synced'",
+    )?;
+    ensure_column(
+        conn,
+        "profiles",
+        "pengelola",
+        "pengelola TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(conn, "channel_rows", "name", "name TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "channel_rows", "url", "url TEXT NOT NULL DEFAULT ''")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            server_url TEXT NOT NULL DEFAULT '',
+            studio_email TEXT,
+            operator_label TEXT NOT NULL DEFAULT '',
+            last_revision INTEGER NOT NULL DEFAULT 0,
+            last_sync_at INTEGER,
+            device_id TEXT NOT NULL DEFAULT '',
+            definitions_revision INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO sync_meta (id) VALUES (1);
+        CREATE TABLE IF NOT EXISTS sync_field_map (
+            field_id INTEGER PRIMARY KEY REFERENCES kv_fields(id) ON DELETE CASCADE,
+            cloud_id TEXT NOT NULL UNIQUE,
+            synced_revision INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sync_channel_row_map (
+            row_id INTEGER PRIMARY KEY REFERENCES channel_rows(id) ON DELETE CASCADE,
+            cloud_row_id TEXT NOT NULL UNIQUE,
+            cloud_profile_id TEXT,
+            synced_revision INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS cloud_employees (
+        name TEXT PRIMARY KEY COLLATE NOCASE,
+        active INTEGER NOT NULL DEFAULT 1,
+        synced_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS pending_profile_metadata (
+            profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+            name TEXT,
+            email TEXT,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_profiles_cloud_profile ON profiles(cloud_profile_id);
+        CREATE INDEX IF NOT EXISTS idx_profiles_account_key ON profiles(account_key);",
+    )
+    .map_err(err)?;
+    ensure_column(conn, "sync_meta", "device_id", "device_id TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "sync_meta",
+        "definitions_revision",
+        "definitions_revision INTEGER NOT NULL DEFAULT 0",
+    )?;
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_profiles_gaia_id;
+         DROP INDEX IF EXISTS idx_sync_conflicts_entity;
+         DROP TABLE IF EXISTS sync_tombstones;
+         DROP TABLE IF EXISTS sync_conflicts;",
+    )
+    .map_err(err)?;
+    if column_exists(conn, "sync_meta", "bootstrap_status")? {
+        let _ = conn.execute("ALTER TABLE sync_meta DROP COLUMN bootstrap_status", []);
+    }
+    if column_exists(conn, "profiles", "gaia_id")? {
+        let _ = conn.execute("ALTER TABLE profiles DROP COLUMN gaia_id", []);
+    }
+    migrate_fixed_fields(conn)?;
+    Ok(())
+}
+
+fn migrate_fixed_fields(conn: &Connection) -> Result<(), String> {
+    // Legacy builtin Pengelola values -> profiles.pengelola JSON names.
+    let pengelola_field: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM kv_fields WHERE builtin_key = 'pengelola' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some(field_id) = pengelola_field {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.id, v.value FROM profiles p
+                     JOIN profile_field_values v ON v.profile_id = p.id AND v.field_id = ?1
+                     WHERE COALESCE(TRIM(p.pengelola), '') IN ('', '[]')",
+                )
+                .map_err(err)?;
+            let iter = stmt
+                .query_map(params![field_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            let mut out = Vec::new();
+            for row in iter {
+                out.push(row.map_err(err)?);
+            }
+            out
+        };
+        for (profile_id, raw) in rows {
+            let names: Vec<String> = match serde_json::from_str::<Vec<String>>(&raw) {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect(),
+                Err(_) => raw
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect(),
+            };
+            let encoded = serde_json::to_string(&names).map_err(err)?;
+            conn.execute(
+                "UPDATE profiles SET pengelola = ?2 WHERE id = ?1",
+                params![profile_id, encoded],
+            )
+            .map_err(err)?;
+        }
+    }
+    // Legacy builtin Nama Channel cell -> channel_rows.name.
+    let channel_name_field: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM kv_fields WHERE builtin_key = 'channel_name' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some(field_id) = channel_name_field {
+        conn.execute(
+            "UPDATE channel_rows
+             SET name = COALESCE(
+               (SELECT v.value FROM channel_row_values v
+                WHERE v.row_id = channel_rows.id AND v.field_id = ?1),
+               ''
+             )
+             WHERE COALESCE(TRIM(name), '') = ''",
+            params![field_id],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn mark_profile_dirty(conn: &Connection, profile_id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE profiles SET sync_state = 'cloud_dirty' WHERE id = ?1",
+        params![profile_id],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn mark_field_dirty(conn: &Connection, field_id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE kv_fields SET sync_state = 'cloud_dirty' WHERE id = ?1",
+        params![field_id],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn mark_row_dirty(conn: &Connection, row_id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE channel_rows SET sync_state = 'cloud_dirty' WHERE id = ?1",
+        params![row_id],
+    )
+    .map_err(err)?;
     Ok(())
 }
 
@@ -840,8 +1057,8 @@ pub fn insert_profile(
     data_dir: &str,
 ) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO profiles (id, name, email, source_dir, data_dir, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO profiles (id, name, email, source_dir, data_dir, created_at, sync_state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'cloud_dirty')",
         params![id, name, email, source_dir, data_dir, now_unix()],
     )
     .map_err(err)?;
@@ -980,6 +1197,7 @@ pub fn list_kv_fields_for_scope(
             show_in_card: show_in_card != 0,
             scope: field_scope,
             options,
+            cloud_id: None,
         });
     }
     Ok(fields)
@@ -1068,6 +1286,7 @@ fn fields_for_profile(
             show_in_filter: field.show_in_filter,
             options: field.options,
             value: values.remove(&field.id).unwrap_or_default(),
+            cloud_id: None,
         })
         .collect())
 }
@@ -1075,11 +1294,24 @@ fn fields_for_profile(
 pub fn get_profile(conn: &Connection, id: &str) -> Result<ProfileDetail, String> {
     let summary = get_profile_summary(conn, id)?
         .ok_or_else(|| "Profil tidak ditemukan".to_string())?;
+    let pengelola_raw: Option<String> = conn
+        .query_row(
+            "SELECT pengelola FROM profiles WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let pengelola: Vec<String> = pengelola_raw
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+        .unwrap_or_default();
     let fields = fields_for_profile(conn, id)?;
     let channel_fields = list_kv_fields_for_scope(conn, Some("channel"))?;
     let channel_rows = channel_rows_for_profile(conn, id, &channel_fields)?;
     Ok(ProfileDetail {
         profile: summary,
+        pengelola,
         fields,
         channel_fields,
         channel_rows,
@@ -1113,6 +1345,8 @@ pub fn update_profile_metadata(
     let next_name = name.map(str::trim).filter(|value| !value.is_empty());
     let next_email = email.map(str::trim).filter(|value| !value.is_empty());
     let mut changed = false;
+    let mut pending_name: Option<&str> = None;
+    let mut pending_email: Option<&str> = None;
     if let Some(next_name) = next_name {
         if next_name != current_name {
             conn.execute(
@@ -1121,6 +1355,7 @@ pub fn update_profile_metadata(
             )
             .map_err(err)?;
             changed = true;
+            pending_name = Some(next_name);
         }
     }
     if let Some(next_email) = next_email {
@@ -1131,6 +1366,31 @@ pub fn update_profile_metadata(
             )
             .map_err(err)?;
             changed = true;
+            pending_email = Some(next_email);
+        }
+    }
+    if changed {
+        let cloud_profile_id: Option<String> = conn
+            .query_row(
+                "SELECT cloud_profile_id FROM profiles WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(err)?
+            .flatten()
+            .filter(|value| !value.trim().is_empty());
+        if cloud_profile_id.is_some() {
+            conn.execute(
+                "INSERT INTO pending_profile_metadata (profile_id, name, email, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id) DO UPDATE SET
+                     name = COALESCE(excluded.name, pending_profile_metadata.name),
+                     email = COALESCE(excluded.email, pending_profile_metadata.email),
+                     updated_at = excluded.updated_at",
+                params![id, pending_name, pending_email, now_unix()],
+            )
+            .map_err(err)?;
         }
     }
     Ok(changed)
@@ -1152,20 +1412,30 @@ pub fn list_profiles(
         if selection.values.is_empty() {
             continue;
         }
-        let field_info: Option<(String, i64, String)> = conn
+        let field_info: Option<(String, i64, String, String)> = conn
             .query_row(
-                "SELECT field_type, show_in_filter, scope FROM kv_fields WHERE id = ?1",
+                "SELECT field_type, show_in_filter, scope, COALESCE(builtin_key, '')
+                 FROM kv_fields WHERE id = ?1",
                 params![selection.field_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(err)?;
-        let Some((field_type, show_in_filter, scope)) = field_info else {
+        let Some((field_type, show_in_filter, scope, builtin_key)) = field_info else {
             clauses.push("0".to_string());
             continue;
         };
         if show_in_filter == 0 {
             clauses.push("0".to_string());
+            continue;
+        }
+        if builtin_key == "pengelola" {
+            let ors = vec!["COALESCE(p.pengelola, '[]') LIKE ? ESCAPE '\\'"; selection.values.len()]
+                .join(" OR ");
+            clauses.push(format!("({ors})"));
+            for value in &selection.values {
+                params.push(SqlValue::Text(format!("%\"{}\"%", escape_like(value))));
+            }
             continue;
         }
         if scope == "channel" {
@@ -1177,7 +1447,7 @@ pub fn list_profiles(
             continue;
         }
         match field_type.as_str() {
-            "option" | "str" | "angka" | "date" | "datetime" => {
+            "option" | "str" | "password" | "angka" | "date" | "datetime" => {
                 let placeholders = vec!["?"; selection.values.len()].join(", ");
                 clauses.push(format!(
                     "EXISTS (SELECT 1 FROM profile_field_values fv
@@ -1232,7 +1502,7 @@ pub fn list_profiles(
         );
         for (field_id, field_type, values) in &channel_conditions {
             match field_type.as_str() {
-                "option" | "str" | "angka" | "date" | "datetime" => {
+                "option" | "str" | "password" | "angka" | "date" | "datetime" => {
                     let placeholders = vec!["?"; values.len()].join(", ");
                     clause.push_str(&format!(
                         " AND EXISTS (SELECT 1 FROM channel_row_values cv
@@ -1295,18 +1565,22 @@ pub fn list_profiles(
             clauses.push(
                 "(p.name LIKE ? ESCAPE '\\'
                   OR COALESCE(p.email, '') LIKE ? ESCAPE '\\'
+                  OR COALESCE(p.pengelola, '[]') LIKE ? ESCAPE '\\'
                   OR EXISTS (SELECT 1 FROM profile_field_values fv
                              JOIN kv_fields kf ON kf.id = fv.field_id
                              WHERE fv.profile_id = p.id AND kf.scope = 'profile'
                                AND (kf.name LIKE ? ESCAPE '\\' OR fv.value LIKE ? ESCAPE '\\'))
                   OR EXISTS (SELECT 1 FROM channel_rows cr
-                             JOIN channel_row_values cv ON cv.row_id = cr.id
-                             JOIN kv_fields ckf ON ckf.id = cv.field_id
-                             WHERE cr.profile_id = p.id AND ckf.scope = 'channel'
-                               AND (ckf.name LIKE ? ESCAPE '\\' OR cv.value LIKE ? ESCAPE '\\')))"
+                             WHERE cr.profile_id = p.id
+                               AND (COALESCE(cr.name, '') LIKE ? ESCAPE '\\'
+                                 OR COALESCE(cr.url, '') LIKE ? ESCAPE '\\'
+                                 OR EXISTS (SELECT 1 FROM channel_row_values cv
+                                            JOIN kv_fields ckf ON ckf.id = cv.field_id
+                                            WHERE cv.row_id = cr.id AND ckf.scope = 'channel'
+                                              AND (ckf.name LIKE ? ESCAPE '\\' OR cv.value LIKE ? ESCAPE '\\')))))"
                     .to_string(),
             );
-            for _ in 0..6 {
+            for _ in 0..9 {
                 params.push(SqlValue::Text(pattern.clone()));
             }
         }
@@ -1362,6 +1636,71 @@ pub fn delete_profile(conn: &Connection, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn purge_cloud_profiles_without_folder_once(
+    conn: &Connection,
+    data_root: &Path,
+) -> Result<usize, String> {
+    ensure_column(
+        conn,
+        "sync_meta",
+        "folder_cleanup_done",
+        "folder_cleanup_done INTEGER NOT NULL DEFAULT 0",
+    )?;
+    let done: i64 = conn
+        .query_row(
+            "SELECT COALESCE(folder_cleanup_done, 0) FROM sync_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?
+        .unwrap_or(0);
+    if done != 0 {
+        return Ok(0);
+    }
+    let removed = purge_cloud_profiles_without_folder(conn, data_root)?;
+    conn.execute(
+        "UPDATE sync_meta SET folder_cleanup_done = 1 WHERE id = 1",
+        [],
+    )
+    .map_err(err)?;
+    Ok(removed)
+}
+
+pub fn purge_cloud_profiles_without_folder(
+    conn: &Connection,
+    data_root: &Path,
+) -> Result<usize, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, data_dir FROM profiles
+             WHERE cloud_profile_id IS NOT NULL AND TRIM(cloud_profile_id) != ''",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?;
+    let mut stale_ids = Vec::new();
+    for row in rows {
+        let (id, data_dir) = row.map_err(err)?;
+        let dir = data_dir.trim();
+        let has_folder = !dir.is_empty() && data_root.join(dir).join("Default").is_dir();
+        if !has_folder {
+            stale_ids.push(id);
+        }
+    }
+    drop(stmt);
+    let mut removed = 0usize;
+    for id in stale_ids {
+        removed += conn
+            .execute("DELETE FROM profiles WHERE id = ?1", params![id])
+            .map_err(err)?;
+    }
+    Ok(removed)
+}
+
 fn build_filter_facet(
     field: &KvField,
     scope: &str,
@@ -1403,7 +1742,7 @@ fn build_filter_facet(
                 });
             }
         }
-        "str" | "angka" | "date" | "datetime" => {
+        "str" | "password" | "angka" | "date" | "datetime" => {
             let mut counts: HashMap<String, (String, HashSet<String>)> = HashMap::new();
             for (owner, value) in entries {
                 let trimmed = value.trim();
@@ -1470,11 +1809,96 @@ fn build_filter_facet(
     })
 }
 
+fn build_pengelola_filter_facet(
+    conn: &Connection,
+    field: &KvField,
+) -> Result<Option<FilterFacet>, String> {
+    if !field.show_in_filter {
+        return Ok(None);
+    }
+    let mut counts: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, COALESCE(pengelola, '[]') FROM profiles")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        for row in rows {
+            let (profile_id, raw) = row.map_err(err)?;
+            let names: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            for name in names {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.to_lowercase();
+                counts
+                    .entry(key)
+                    .and_modify(|entry| {
+                        entry.1.insert(profile_id.clone());
+                    })
+                    .or_insert_with(|| (trimmed.to_string(), HashSet::from([profile_id.clone()])));
+            }
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare("SELECT name FROM cloud_employees WHERE active = 1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(err)?;
+        for row in rows {
+            let name = row.map_err(err)?;
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_lowercase();
+            counts
+                .entry(key)
+                .and_modify(|entry| {
+                    if entry.0.is_empty() {
+                        entry.0 = trimmed.to_string();
+                    }
+                })
+                .or_insert_with(|| (trimmed.to_string(), HashSet::new()));
+        }
+    }
+    let mut values: Vec<FilterFacetValue> = counts
+        .into_values()
+        .map(|(value, owners)| FilterFacetValue {
+            value,
+            profile_count: owners.len() as i64,
+        })
+        .collect();
+    values.sort_by(|a, b| a.value.to_lowercase().cmp(&b.value.to_lowercase()));
+    if values.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FilterFacet {
+        field_id: field.id,
+        field_name: field.name.clone(),
+        field_type: field.field_type.clone(),
+        scope: "profile".to_string(),
+        values,
+    }))
+}
+
 pub fn list_filter_facets(conn: &Connection) -> Result<Vec<FilterFacet>, String> {
     let mut facets = Vec::new();
     let profile_fields = list_kv_fields_for_scope(conn, Some("profile"))?;
     for field in profile_fields {
         if !field.show_in_filter {
+            continue;
+        }
+        if field.builtin_key.as_deref() == Some("pengelola") {
+            if let Some(facet) = build_pengelola_filter_facet(conn, &field)? {
+                facets.push(facet);
+            }
             continue;
         }
         let entries: Vec<(String, String)> = {
@@ -1530,6 +1954,7 @@ pub fn list_filter_facets(conn: &Connection) -> Result<Vec<FilterFacet>, String>
     Ok(facets)
 }
 
+#[cfg(test)]
 fn validate_field_type(field_type: &str) -> Result<(), String> {
     if KV_FIELD_TYPES.contains(&field_type) {
         Ok(())
@@ -1556,6 +1981,7 @@ pub fn create_kv_field(
     create_kv_field_scoped(conn, name, field_type, "profile")
 }
 
+#[cfg(test)]
 pub fn create_kv_field_scoped(
     conn: &Connection,
     name: &str,
@@ -1573,8 +1999,8 @@ pub fn create_kv_field_scoped(
     let position = next_kv_field_position(conn)?;
     let show_in_filter = matches!(field_type, "option" | "multioption" | "tags" | "label");
     conn.execute(
-        "INSERT INTO kv_fields (name, field_type, position, show_in_filter, show_in_card, scope)
-         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        "INSERT INTO kv_fields (name, field_type, position, show_in_filter, show_in_card, scope, sync_state)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, 'cloud_dirty')",
         params![
             name,
             field_type,
@@ -1595,9 +2021,11 @@ pub fn create_kv_field_scoped(
         show_in_card: false,
         scope: scope.to_string(),
         options: Vec::new(),
+        cloud_id: None,
     })
 }
 
+#[cfg(test)]
 pub fn rename_kv_field(conn: &Connection, id: i64, name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
@@ -1605,7 +2033,7 @@ pub fn rename_kv_field(conn: &Connection, id: i64, name: &str) -> Result<(), Str
     }
     let changed = conn
         .execute(
-            "UPDATE kv_fields SET name = ?2 WHERE id = ?1",
+            "UPDATE kv_fields SET name = ?2, sync_state = 'cloud_dirty' WHERE id = ?1",
             params![id, name],
         )
         .map_err(|e| unique_err(e, "Nama atribut sudah ada"))?;
@@ -1615,6 +2043,7 @@ pub fn rename_kv_field(conn: &Connection, id: i64, name: &str) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(test)]
 pub fn set_kv_field_show_in_filter(
     conn: &Connection,
     id: i64,
@@ -1622,7 +2051,7 @@ pub fn set_kv_field_show_in_filter(
 ) -> Result<(), String> {
     let changed = conn
         .execute(
-            "UPDATE kv_fields SET show_in_filter = ?2 WHERE id = ?1",
+            "UPDATE kv_fields SET show_in_filter = ?2, sync_state = 'cloud_dirty' WHERE id = ?1",
             params![id, if show_in_filter { 1 } else { 0 }],
         )
         .map_err(err)?;
@@ -1632,6 +2061,7 @@ pub fn set_kv_field_show_in_filter(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn set_kv_field_scope(conn: &Connection, id: i64, scope: &str) -> Result<(), String> {
     if scope != "profile" && scope != "channel" {
         return Err("Scope atribut tidak valid".to_string());
@@ -1652,13 +2082,13 @@ pub fn set_kv_field_scope(conn: &Connection, id: i64, scope: &str) -> Result<(),
         Some((_, _)) => {
             if scope == "channel" {
                 conn.execute(
-                    "UPDATE kv_fields SET scope = ?2, show_in_card = 0 WHERE id = ?1",
+                    "UPDATE kv_fields SET scope = ?2, show_in_card = 0, sync_state = 'cloud_dirty' WHERE id = ?1",
                     params![id, scope],
                 )
                 .map_err(err)?;
             } else {
                 conn.execute(
-                    "UPDATE kv_fields SET scope = ?2 WHERE id = ?1",
+                    "UPDATE kv_fields SET scope = ?2, sync_state = 'cloud_dirty' WHERE id = ?1",
                     params![id, scope],
                 )
                 .map_err(err)?;
@@ -1668,6 +2098,7 @@ pub fn set_kv_field_scope(conn: &Connection, id: i64, scope: &str) -> Result<(),
     }
 }
 
+#[cfg(test)]
 pub fn set_kv_field_show_in_card(
     conn: &Connection,
     id: i64,
@@ -1675,7 +2106,7 @@ pub fn set_kv_field_show_in_card(
 ) -> Result<(), String> {
     let changed = conn
         .execute(
-            "UPDATE kv_fields SET show_in_card = ?2 WHERE id = ?1",
+            "UPDATE kv_fields SET show_in_card = ?2, sync_state = 'cloud_dirty' WHERE id = ?1",
             params![id, if show_in_card { 1 } else { 0 }],
         )
         .map_err(err)?;
@@ -1685,6 +2116,7 @@ pub fn set_kv_field_show_in_card(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn delete_kv_field(conn: &Connection, id: i64) -> Result<(), String> {
     let row: Option<Option<String>> = conn
         .query_row(
@@ -1705,6 +2137,7 @@ pub fn delete_kv_field(conn: &Connection, id: i64) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub fn create_kv_field_option(
     conn: &Connection,
     field_id: i64,
@@ -1740,6 +2173,7 @@ pub fn create_kv_field_option(
         params![field_id, name, position],
     )
     .map_err(|e| unique_err(e, "Nama opsi sudah ada"))?;
+    mark_field_dirty(conn, field_id)?;
     Ok(KvFieldOption {
         id: conn.last_insert_rowid(),
         field_id,
@@ -1748,6 +2182,7 @@ pub fn create_kv_field_option(
     })
 }
 
+#[cfg(test)]
 pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> {
     let info: Option<(i64, String, String)> = conn
         .query_row(
@@ -1765,6 +2200,7 @@ pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> 
 
     conn.execute("DELETE FROM kv_field_options WHERE id = ?1", params![id])
         .map_err(err)?;
+    mark_field_dirty(conn, field_id)?;
 
     let mut values: Vec<(String, String)> = Vec::new();
     {
@@ -1789,6 +2225,7 @@ pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> 
                     params![profile_id, field_id],
                 )
                 .map_err(err)?;
+                mark_profile_dirty(conn, &profile_id)?;
             }
         } else if field_type == "multioption" || field_type == "label" {
             let mut names: Vec<String> = serde_json::from_str(&value).unwrap_or_default();
@@ -1809,6 +2246,7 @@ pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> 
                     )
                     .map_err(err)?;
                 }
+                mark_profile_dirty(conn, &profile_id)?;
             }
         }
     }
@@ -1835,6 +2273,7 @@ pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> 
                     params![row_id, field_id],
                 )
                 .map_err(err)?;
+                mark_row_dirty(conn, row_id)?;
             }
         } else if field_type == "multioption" || field_type == "label" {
             let mut names: Vec<String> = serde_json::from_str(&value).unwrap_or_default();
@@ -1855,6 +2294,7 @@ pub fn delete_kv_field_option(conn: &Connection, id: i64) -> Result<(), String> 
                     )
                     .map_err(err)?;
                 }
+                mark_row_dirty(conn, row_id)?;
             }
         }
     }
@@ -1982,7 +2422,7 @@ fn normalize_typed_value(
     raw_value: &str,
 ) -> Result<Option<String>, String> {
     match field_type {
-        "str" => {
+        "str" | "password" => {
             let trimmed = raw_value.trim();
             if trimmed.is_empty() {
                 Ok(None)
@@ -2066,12 +2506,12 @@ fn normalize_typed_value(
     }
 }
 
-pub fn set_profile_field_value(
+pub fn normalize_profile_field_value(
     conn: &Connection,
     profile_id: &str,
     field_id: i64,
     raw_value: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     ensure_profile_exists(conn, profile_id)?;
     let field_info: Option<(String, String)> = conn
         .query_row(
@@ -2086,8 +2526,70 @@ pub fn set_profile_field_value(
     if scope != "profile" {
         return Err("Atribut channel tidak dapat diisi di profile".to_string());
     }
+    normalize_typed_value(conn, &field_type, Some(field_id), raw_value)
+}
+
+pub fn normalize_channel_cell_value(
+    conn: &Connection,
+    row_id: i64,
+    field_id: i64,
+    raw_value: &str,
+) -> Result<Option<String>, String> {
+    let row_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM channel_rows WHERE id = ?1",
+            params![row_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if row_exists.is_none() {
+        return Err("Baris channel tidak ditemukan".to_string());
+    }
+    let field_info: Option<(String, String)> = conn
+        .query_row(
+            "SELECT field_type, scope FROM kv_fields WHERE id = ?1",
+            params![field_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let (field_type, scope) =
+        field_info.ok_or_else(|| "Atribut tidak ditemukan".to_string())?;
+    if scope != "channel" {
+        return Err("Atribut profil tidak dapat diisi pada baris channel".to_string());
+    }
+    normalize_typed_value(conn, &field_type, Some(field_id), raw_value)
+}
+
+#[cfg(test)]
+pub fn set_profile_field_value(
+    conn: &Connection,
+    profile_id: &str,
+    field_id: i64,
+    raw_value: &str,
+) -> Result<(), String> {
+    ensure_profile_exists(conn, profile_id)?;
+    let field_info: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT field_type, scope, COALESCE(builtin_key, '') FROM kv_fields WHERE id = ?1",
+            params![field_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let (field_type, scope, builtin_key) =
+        field_info.ok_or_else(|| "Atribut tidak ditemukan".to_string())?;
+    if scope != "profile" {
+        return Err("Atribut channel tidak dapat diisi di profile".to_string());
+    }
 
     let normalized = normalize_typed_value(conn, &field_type, Some(field_id), raw_value)?;
+    let pengelola_json = if builtin_key == "pengelola" {
+        Some(normalized.clone().unwrap_or_else(|| "[]".to_string()))
+    } else {
+        None
+    };
     match normalized {
         Some(value) => {
             conn.execute(
@@ -2106,6 +2608,14 @@ pub fn set_profile_field_value(
             .map_err(err)?;
         }
     }
+    if let Some(pengelola_json) = pengelola_json {
+        conn.execute(
+            "UPDATE profiles SET pengelola = ?2 WHERE id = ?1",
+            params![profile_id, pengelola_json],
+        )
+        .map_err(err)?;
+    }
+    mark_profile_dirty(conn, profile_id)?;
     Ok(())
 }
 
@@ -2138,16 +2648,21 @@ fn channel_rows_for_profile(
             value_map.insert((row_id, field_id), value);
         }
     }
-    let rows_data: Vec<(i64, i64)> = {
+    let rows_data: Vec<(i64, String, String, i64)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT id, position FROM channel_rows
+                "SELECT id, COALESCE(name, ''), COALESCE(url, ''), position FROM channel_rows
                  WHERE profile_id = ?1 ORDER BY position, id",
             )
             .map_err(err)?;
         let iter = stmt
             .query_map(params![profile_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
             })
             .map_err(err)?;
         let mut rows = Vec::new();
@@ -2158,8 +2673,8 @@ fn channel_rows_for_profile(
     };
     let rows = rows_data
         .into_iter()
-        .map(|(row_id, position)| {
-            let cells = channel_fields
+        .map(|(row_id, name, url, position)| {
+            let attributes = channel_fields
                 .iter()
                 .map(|field| ChannelCell {
                     field_id: field.id,
@@ -2167,18 +2682,23 @@ fn channel_rows_for_profile(
                         .get(&(row_id, field.id))
                         .cloned()
                         .unwrap_or_default(),
+                    cloud_id: None,
                 })
                 .collect();
             ChannelRow {
                 id: row_id,
+                name,
+                url,
                 position,
-                cells,
+                attributes,
+                cloud_id: None,
             }
         })
         .collect();
     Ok(rows)
 }
 
+#[cfg(test)]
 pub fn add_channel_row(conn: &Connection, profile_id: &str) -> Result<ChannelRow, String> {
     ensure_profile_exists(conn, profile_id)?;
     let position: i64 = conn
@@ -2188,16 +2708,17 @@ pub fn add_channel_row(conn: &Connection, profile_id: &str) -> Result<ChannelRow
             |row| row.get(0),
         )
         .map_err(err)?;
+    let default_name = format!("Channel {}", position + 1);
     conn.execute(
-        "INSERT INTO channel_rows (profile_id, position) VALUES (?1, ?2)",
-        params![profile_id, position],
+        "INSERT INTO channel_rows (profile_id, position, name, url, sync_state)
+         VALUES (?1, ?2, ?3, '', 'cloud_dirty')",
+        params![profile_id, position, default_name],
     )
     .map_err(err)?;
     let row_id = conn.last_insert_rowid();
-    let default_name = format!("Channel {}", position + 1);
     let name_field_id: Option<i64> = conn
         .query_row(
-            "SELECT id FROM kv_fields WHERE builtin_key = 'channel_name'",
+            "SELECT id FROM kv_fields WHERE builtin_key = 'channel_name' LIMIT 1",
             [],
             |row| row.get(0),
         )
@@ -2211,7 +2732,7 @@ pub fn add_channel_row(conn: &Connection, profile_id: &str) -> Result<ChannelRow
         .map_err(err)?;
     }
     let channel_fields = list_kv_fields_for_scope(conn, Some("channel"))?;
-    let cells = channel_fields
+    let attributes = channel_fields
         .iter()
         .map(|field| ChannelCell {
             field_id: field.id,
@@ -2220,15 +2741,20 @@ pub fn add_channel_row(conn: &Connection, profile_id: &str) -> Result<ChannelRow
             } else {
                 String::new()
             },
+            cloud_id: None,
         })
         .collect();
     Ok(ChannelRow {
         id: row_id,
+        name: default_name,
+        url: String::new(),
         position,
-        cells,
+        attributes,
+        cloud_id: None,
     })
 }
 
+#[cfg(test)]
 pub fn delete_channel_row(conn: &Connection, row_id: i64) -> Result<(), String> {
     let changed = conn
         .execute("DELETE FROM channel_rows WHERE id = ?1", params![row_id])
@@ -2239,6 +2765,7 @@ pub fn delete_channel_row(conn: &Connection, row_id: i64) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg(test)]
 pub fn set_channel_cell(
     conn: &Connection,
     row_id: i64,
@@ -2288,6 +2815,7 @@ pub fn set_channel_cell(
             .map_err(err)?;
         }
     }
+    mark_row_dirty(conn, row_id)?;
     Ok(())
 }
 
@@ -2322,14 +2850,6 @@ mod tests {
             .unwrap_or_else(|| panic!("field {} not found", name))
     }
 
-    fn find_profile_field<'a>(detail: &'a ProfileDetail, name: &str) -> &'a ProfileFieldValue {
-        detail
-            .fields
-            .iter()
-            .find(|field| field.name == name)
-            .unwrap_or_else(|| panic!("profile field {} not found", name))
-    }
-
     fn facet_count(facets: &[FilterFacet], field_name: &str, value: &str) -> i64 {
         facets
             .iter()
@@ -2348,7 +2868,7 @@ mod tests {
     }
 
     fn channel_cell_value(row: &ChannelRow, field_id: i64) -> String {
-        row.cells
+        row.attributes
             .iter()
             .find(|cell| cell.field_id == field_id)
             .map(|cell| cell.value.clone())
@@ -2797,7 +3317,7 @@ mod tests {
         delete_kv_field(&conn, saldo.id).unwrap();
         let detail = get_profile(&conn, "p1").unwrap();
         assert_eq!(detail.channel_fields.len(), 8);
-        assert_eq!(detail.channel_rows[0].cells.len(), 8);
+        assert_eq!(detail.channel_rows[0].attributes.len(), 8);
         assert_eq!(channel_cell_value(&detail.channel_rows[0], bank.id), "BCA");
         assert!(set_channel_cell(&conn, row1.id, saldo.id, "1").is_err());
 
@@ -2998,6 +3518,41 @@ mod tests {
             }],
         });
         assert_eq!(combined, vec!["p-carol"]);
+    }
+
+    #[test]
+    fn search_matches_channel_name_and_url_from_channel_row() {
+        let conn = make_conn();
+        insert_profile(&conn, "p1", "Profil Satu", Some("satu@example.com"), None, "profiles/p1")
+            .unwrap();
+        insert_profile(&conn, "p2", "Profil Dua", Some("dua@example.com"), None, "profiles/p2")
+            .unwrap();
+        let row = add_channel_row(&conn, "p1").unwrap();
+        conn.execute(
+            "DELETE FROM channel_row_values WHERE row_id = ?1",
+            params![row.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE channel_rows SET name = 'Channel Bisnis', url = 'https://contoh.id/unik' WHERE id = ?1",
+            params![row.id],
+        )
+        .unwrap();
+        let search = |query: &str| {
+            let mut out = ids(&list_profiles(
+                &conn,
+                &ProfileFilter {
+                    query: Some(query.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap());
+            out.sort();
+            out
+        };
+        assert_eq!(search("Bisnis"), vec!["p1"]);
+        assert_eq!(search("contoh.id"), vec!["p1"]);
+        assert_eq!(search("Channel Bisnis"), vec!["p1"]);
     }
 
     #[test]
@@ -3276,7 +3831,7 @@ mod tests {
 
     #[test]
     fn show_in_filter_controls_facets_and_filtering() {
-        let mut conn = make_conn();
+        let conn = make_conn();
         let fields = list_kv_fields(&conn).unwrap();
         let pengelola = find_field(&fields, "Pengelola");
         let label = create_kv_field(&conn, "Label", "label").unwrap();
@@ -3446,6 +4001,35 @@ mod tests {
         let facets = list_filter_facets(&conn).unwrap();
         assert_eq!(facet_count(&facets, "Label", "promo"), 1);
         assert_eq!(facet_count(&facets, "Label", "vip"), 1);
+    }
+
+    #[test]
+    fn purges_cloud_profiles_without_local_folder_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let root = std::env::temp_dir().join(format!("swaloka-purge-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("profiles/p1/Default")).unwrap();
+        insert_profile(&conn, "p1", "Cloud With Folder", None, None, "profiles/p1").unwrap();
+        insert_profile(&conn, "p2", "Cloud No Data Dir", None, None, "").unwrap();
+        insert_profile(&conn, "p3", "Cloud Missing Folder", None, None, "profiles/p3").unwrap();
+        insert_profile(&conn, "p4", "Local With Folder", None, None, "profiles/p1").unwrap();
+        conn.execute_batch(
+            "UPDATE profiles SET cloud_profile_id = 'cloud-1' WHERE id = 'p1';
+             UPDATE profiles SET cloud_profile_id = 'cloud-2' WHERE id = 'p2';
+             UPDATE profiles SET cloud_profile_id = 'cloud-3' WHERE id = 'p3';",
+        )
+        .unwrap();
+        let removed = purge_cloud_profiles_without_folder(&conn, &root).unwrap();
+        assert_eq!(removed, 2);
+        let remaining: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM profiles ORDER BY id").unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(remaining, vec!["p1".to_string(), "p4".to_string()]);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod chrome;
+mod cloud;
 mod commands;
 mod config;
 mod db;
@@ -43,6 +44,10 @@ pub fn run() {
                 ))
             })?;
             db::init_schema(&conn).map_err(std::io::Error::other)?;
+            db::purge_cloud_profiles_without_folder_once(&conn, &data_root)
+                .map_err(std::io::Error::other)?;
+            cloud::ensure_cloud_profile_folders(&conn, &data_root, &profiles_root)
+                .map_err(std::io::Error::other)?;
             app.manage(AppState {
                 db: Arc::new(Mutex::new(conn)),
                 data_root,
@@ -74,6 +79,28 @@ pub fn run() {
             commands::add_channel_row,
             commands::delete_channel_row,
             commands::set_channel_cell,
+            cloud::cloud_status,
+            cloud::set_cloud_settings,
+            cloud::cloud_login,
+            cloud::cloud_logout,
+            cloud::cloud_catalog_preview,
+            cloud::cloud_profile_detail,
+            cloud::cloud_set_profile_field,
+            cloud::cloud_set_profile_pengelola,
+            cloud::cloud_set_channel_cell,
+            cloud::cloud_set_channel_name,
+            cloud::cloud_set_channel_url,
+            cloud::cloud_add_channel_row,
+            cloud::cloud_delete_channel_row,
+            cloud::cloud_import,
+            cloud::cloud_sync_now,
+            cloud::cloud_local_migration_overview,
+            cloud::cloud_profile_migration_status,
+            cloud::cloud_migrate_local,
+            commands::list_pengelola_options,
+            commands::set_profile_pengelola,
+            commands::set_channel_name,
+            commands::set_channel_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

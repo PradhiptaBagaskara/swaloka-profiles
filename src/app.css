@@ -1,3 +1,10 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "tw-animate-css";
+@import "shadcn-svelte/tailwind.css";
+@import "@fontsource-variable/geist";
+
 :root {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial,
     sans-serif;
@@ -71,6 +78,11 @@ input,
 button,
 textarea {
   font: inherit;
+}
+
+input,
+textarea,
+button:not([data-slot="button"]) {
   color: inherit;
 }
 
@@ -744,8 +756,13 @@ button {
   color: var(--text-muted);
 }
 
-.assign-chip:hover {
+.assign-chip:hover:not(:disabled) {
   border-color: var(--accent-border);
+}
+
+.assign-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .assign-chip.active {
@@ -1599,6 +1616,21 @@ button {
 .field-item .input,
 .field-item select {
   width: 100%;
+}
+
+.field-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-input-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.field-copy-btn {
+  flex: none;
 }
 
 @media (max-width: 760px) {
@@ -2949,4 +2981,443 @@ button {
 .sidebar-update-btn {
   margin-top: 4px;
   justify-content: center;
+}
+
+/* Cloud sync */
+.cloud-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 18px 20px;
+  margin: 0 auto 18px;
+  width: 100%;
+  max-width: 1120px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cloud-card .toolbar {
+  max-width: none;
+  margin: 0;
+  width: 100%;
+}
+
+.cloud-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.cloud-status-grid > div {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cloud-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.cloud-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cloud-subhead {
+  font-weight: 700;
+  font-size: 13px;
+  margin-top: 4px;
+}
+
+.cloud-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cloud-list-head {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cloud-list-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+  padding: 12px;
+}
+
+.cloud-list-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-select-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cloud-item-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+
+/* Profile detail: local vs cloud separation */
+.profile-detail-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0 4px;
+}
+
+.split-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-muted);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.split-title {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.chip.success {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+.chip.cloud {
+  background: #e8f7ee;
+  color: #15803d;
+  border-color: #b7e4c9;
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  .profile-detail-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Profile detail tabs + channel quick edit */
+
+.pengelola-fixed-card {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 14px;
+}
+
+.channel-name-input {
+  font-weight: 600;
+  min-width: 140px;
+}
+
+.channel-url-input {
+  min-width: 180px;
+  font-size: 12px;
+}
+
+
+/* shadcn-svelte theme mapped to Swaloka palette */
+:root {
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--surface);
+  --card-foreground: var(--text);
+  --popover: var(--surface);
+  --popover-foreground: var(--text);
+  --primary: var(--accent);
+  --primary-foreground: #ffffff;
+  --secondary: var(--surface-muted);
+  --secondary-foreground: var(--text);
+  --muted: var(--surface-muted);
+  --muted-foreground: var(--text-muted);
+  --accent-foreground: #ffffff;
+  --destructive: var(--danger);
+  --destructive-foreground: #ffffff;
+  --input: var(--border);
+  --ring: var(--accent);
+  --chart-1: #2563eb;
+  --chart-2: #0ea5e9;
+  --chart-3: #10b981;
+  --chart-4: #f59e0b;
+  --chart-5: #ef4444;
+  --radius: 0.75rem;
+  --sidebar: var(--surface);
+  --sidebar-foreground: var(--text);
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: var(--accent-soft);
+  --sidebar-accent-foreground: var(--accent);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary-foreground: #0f1520;
+    --accent-foreground: #0f1520;
+    --destructive-foreground: #0f1520;
+    --sidebar-primary-foreground: #0f1520;
+    --sidebar-accent-foreground: #93c5fd;
+  }
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto,
+    Helvetica, Arial, sans-serif;
+  --font-heading: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+/* shadcn-svelte profile detail tuning */
+.detail-tabs-ui {
+  margin-top: 16px;
+}
+
+.detail-tabs-list {
+  width: 100%;
+  justify-content: flex-start;
+  border-bottom: 1px solid var(--border);
+}
+
+.detail-tabs-list [data-slot="tabs-trigger"] {
+  flex: 0 0 auto;
+  padding-inline: 10px;
+  height: 32px;
+}
+
+.detail-tab-content {
+  padding-top: 2px;
+}
+
+.channel-table .channel-name-input,
+.channel-table .channel-url-input {
+  height: 30px;
+  min-width: 150px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: none;
+  font-size: 12px;
+}
+
+.channel-table .channel-url-input {
+  min-width: 200px;
+}
+
+.channel-table .cell-input:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.cell-input-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 140px;
+}
+
+.cell-input-row .cell-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cell-copy-btn {
+  flex: none;
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+.channel-table .icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+.channel-table tbody tr:hover {
+  background: transparent;
+}
+
+.channel-table tbody tr:nth-child(even):hover {
+  background: var(--surface-muted);
+}
+
+.channel-table tbody td:hover {
+  background: var(--accent-soft);
+}
+
+
+/* Cloud Import multi-select dropdown */
+.cloud-import-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cloud-import-dropdown {
+  position: relative;
+}
+
+.cloud-import-trigger {
+  min-width: 220px;
+  justify-content: space-between;
+}
+
+.cloud-import-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 45;
+  width: min(520px, calc(100vw - 32px));
+  max-height: min(70vh, 460px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cloud-import-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-import-group {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface-muted);
+}
+
+.cloud-import-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  cursor: pointer;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.cloud-import-group-head .hint {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.cloud-import-children {
+  display: flex;
+  flex-direction: column;
+}
+
+.cloud-import-option {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 10px 8px 26px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+
+.cloud-import-option:last-child {
+  border-bottom: none;
+}
+
+.cloud-import-option.selected {
+  background: var(--accent-soft);
+}
+
+.cloud-import-option.disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.cloud-import-primary {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cloud-import-option .chip {
+  align-self: flex-start;
+  margin-top: 2px;
+  font-size: 11px;
 }

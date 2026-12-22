@@ -42,6 +42,7 @@ export interface ProfileSummary {
 
 export type KvFieldType =
   | "str"
+  | "password"
   | "angka"
   | "date"
   | "datetime"
@@ -52,6 +53,7 @@ export type KvFieldType =
 
 export const FIELD_TYPE_LABELS: Record<KvFieldType, string> = {
   str: "Teks",
+  password: "Password",
   angka: "Angka",
   date: "Tanggal",
   datetime: "Tanggal & waktu",
@@ -81,6 +83,7 @@ export interface KvField {
   showInCard: boolean;
   scope: AttributeScope;
   options: KvFieldOption[];
+  cloudId?: string;
 }
 
 export interface ProfileFieldValue {
@@ -93,6 +96,7 @@ export interface ProfileFieldValue {
   showInFilter: boolean;
   options: KvFieldOption[];
   value: string;
+  cloudId?: string;
 }
 
 export interface FilterFacetValue {
@@ -116,16 +120,21 @@ export interface FieldFilterSelection {
 export interface ChannelCell {
   fieldId: number;
   value: string;
+  cloudId?: string;
 }
 
 export interface ChannelRow {
   id: number;
+  name: string;
+  url: string;
   position: number;
-  cells: ChannelCell[];
+  attributes: ChannelCell[];
+  cloudId?: string;
 }
 
 export interface ProfileDetail {
   profile: ProfileSummary;
+  pengelola: string[];
   fields: ProfileFieldValue[];
   channelFields: KvField[];
   channelRows: ChannelRow[];
@@ -138,5 +147,88 @@ export interface ProfileFilter {
 
 export interface LaunchResult {
   launched: boolean;
+  message: string | null;
+}
+
+export interface CloudStatus {
+  configured: boolean;
+  loggedIn: boolean;
+  serverUrl: string;
+  email: string | null;
+  deviceId: string;
+  operatorLabel: string;
+  lastRevision: number;
+  lastSyncAt: number | null;
+}
+
+export interface CloudSelector {
+  pengelola: string[];
+  gmail: string[];
+}
+
+export interface CloudCatalogProfile {
+  cloudId: string;
+  name: string;
+  email: string | null;
+  accountKey: string;
+  pengelola: string[];
+  localProfileId: string | null;
+  hasLocalFolder: boolean;
+  channelCount: number;
+  attributes: Record<string, string>;
+  cardFields: ProfileCardField[];
+}
+
+export interface CloudCatalogPreview {
+  revision: number;
+  total: number;
+  matchedLocal: number;
+  cloudOnly: number;
+  fields: KvField[];
+  profiles: CloudCatalogProfile[];
+}
+
+export interface CloudImportResult {
+  revision: number;
+  profiles: number;
+  channelRows: number;
+  definitions: number;
+}
+
+export interface CloudSyncResult {
+  skipped: boolean;
+  revision: number;
+  pushed: number;
+  pulled: number;
+  conflicts: number;
+  message: string | null;
+}
+
+export interface LocalProfileMigrationItem {
+  profileId: string;
+  name: string;
+  email: string | null;
+  dataDir: string;
+  hasLocalFolder: boolean;
+  cloudProfileId: string | null;
+  cloudLinked: boolean;
+  accountKey: string | null;
+  migrationNeeded: boolean;
+}
+
+export interface LocalMigrationOverview {
+  cloudConfigured: boolean;
+  loggedIn: boolean;
+  pendingProfiles: number;
+  pendingAttributes: number;
+  profiles: LocalProfileMigrationItem[];
+}
+
+export interface CloudMigrationResult {
+  createdAttributes: number;
+  createdProfiles: number;
+  createdChannels: number;
+  pendingProfiles: number;
+  revision: number;
   message: string | null;
 }

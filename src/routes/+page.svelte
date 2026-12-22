@@ -160,8 +160,15 @@
     const refreshOnFocus = () => {
       void loadProfilesNow();
     };
+    const refreshOnCloudSync = () => {
+      void refreshAll();
+    };
     window.addEventListener("focus", refreshOnFocus);
-    return () => window.removeEventListener("focus", refreshOnFocus);
+    window.addEventListener("swaloka:cloud-synced", refreshOnCloudSync);
+    return () => {
+      window.removeEventListener("focus", refreshOnFocus);
+      window.removeEventListener("swaloka:cloud-synced", refreshOnCloudSync);
+    };
   });
 </script>
 

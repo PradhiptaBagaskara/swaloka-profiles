@@ -45,6 +45,9 @@
               {:else}
                 <span class="profile-email">Email belum tersedia</span>
               {/if}
+              {#if !profile.dataDir.trim()}
+                <span class="chip" title="Profil hanya metadata cloud; folder Chrome lokal belum ada">Cloud</span>
+              {/if}
             </div>
             {#if profile.cardFields.length > 0}
               <div class="chips profile-card-attrs">
@@ -63,11 +66,17 @@
           <button
             class="btn primary small card-launch"
             type="button"
-            title="Buka Chrome untuk profil ini"
+            title={profile.dataDir.trim()
+              ? "Buka Chrome untuk profil ini"
+              : "Profil cloud belum memiliki folder Chrome lokal"}
             onclick={() => onLaunch(profile.id)}
-            disabled={launchingId === profile.id}
+            disabled={launchingId === profile.id || !profile.dataDir.trim()}
           >
-            {launchingId === profile.id ? "Membuka..." : "Buka Chrome"}
+            {launchingId === profile.id
+              ? "Membuka..."
+              : profile.dataDir.trim()
+                ? "Buka Chrome"
+                : "Tanpa folder lokal"}
           </button>
         </div>
       </article>

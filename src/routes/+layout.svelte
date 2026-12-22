@@ -12,13 +12,58 @@
   let { children } = $props();
   let appInfo = $state<AppInfo | null>(null);
 
-  onMount(async () => {
-    try {
-      appInfo = await api.getAppInfo();
-    } catch (e) {
-      showToast("error", errorMessage(e));
-    }
+  onMount(() => {
+    const loadInfo = async () => {
+      try {
+        appInfo = await api.getAppInfo();
+      } catch (e) {
+        showToast("error", errorMessage(e));
+      }
+    };
+    void loadInfo();
     void update.check();
+
+    let syncInFlight = false;
+    let syncPending = false;
+    const runAutoSync = async () => {
+      if (syncInFlight) {
+        syncPending = true;
+        return;
+      }
+      if (document.visibilityState === "hidden") return;
+      syncInFlight = true;
+      try {
+        const result = await api.cloudSyncNow(true);
+        if (!result.skipped && (result.pushed > 0 || result.pulled > 0 || result.conflicts > 0)) {
+          window.dispatchEvent(new CustomEvent("swaloka:cloud-synced", { detail: result }));
+          if (result.conflicts > 0) {
+            showToast("error", `${result.conflicts} konflik sinkronisasi menunggu diseleksi.`);
+          }
+        }
+      } catch {
+        // Sinkronisasi otomatis tidak boleh mengganggu pemakaian lokal.
+      } finally {
+        syncInFlight = false;
+        if (syncPending) {
+          syncPending = false;
+          void runAutoSync();
+        }
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void runAutoSync();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void runAutoSync();
+    };
+    const startupTimer = setTimeout(() => void runAutoSync(), 1200);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearTimeout(startupTimer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   });
 </script>
 

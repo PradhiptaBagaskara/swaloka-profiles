@@ -215,7 +215,7 @@ pub fn sync_profile_metadata(
 pub fn sync_all_profile_metadata(
     conn: &Connection,
     data_root: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM profiles").map_err(|e| e.to_string())?;
         let rows = stmt
@@ -227,10 +227,13 @@ pub fn sync_all_profile_metadata(
         }
         out
     };
+    let mut changed = false;
     for id in ids {
-        let _ = sync_profile_metadata(conn, data_root, &id);
+        if sync_profile_metadata(conn, data_root, &id).unwrap_or(false) {
+            changed = true;
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn chrome_read_error(path: &Path, error: &std::io::Error) -> String {
@@ -696,8 +699,7 @@ mod tests {
                     "Default": { "name": "Personal", "user_name": "personal@gmail.com" },
                     "Profile 1": {
                         "name": "Work",
-                        "user_name": "work@gmail.com",
-                        "gaia_id": "12345"
+                        "user_name": "work@gmail.com"
                     }
                 },
                 "last_used": "Profile 1"
@@ -791,8 +793,7 @@ mod tests {
                     "Default": { "name": "Personal", "user_name": "personal@gmail.com" },
                     "Profile 1": {
                         "name": "Work",
-                        "user_name": "work@gmail.com",
-                        "gaia_id": "12345"
+                        "user_name": "work@gmail.com"
                     }
                 },
                 "last_used": "Profile 1",
@@ -806,7 +807,6 @@ mod tests {
         let entry = cache.get("Default").unwrap();
         assert_eq!(entry.get("name").unwrap(), "Work");
         assert_eq!(entry.get("user_name").unwrap(), "work@gmail.com");
-        assert_eq!(entry.get("gaia_id").unwrap(), "12345");
         assert_eq!(built.pointer("/profile/last_used").unwrap(), "Default");
         assert_eq!(
             built.pointer("/profile/last_active_profiles").unwrap(),

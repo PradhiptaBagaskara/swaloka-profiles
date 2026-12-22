@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { ChannelCell, KvField } from "$lib/types";
+  import PasswordEyeIcon from "$lib/components/PasswordEyeIcon.svelte";
+  import { showToast } from "$lib/toast.svelte";
 
   let {
     cell,
@@ -12,15 +14,23 @@
   } = $props();
 
   let tagDraft = $state("");
+  let passwordVisible = $state(false);
   let saving = $state(false);
+  let pendingValue: string | null = null;
 
   async function save(value: string) {
+    pendingValue = value;
     if (saving) return;
     saving = true;
     try {
-      await onSave(value);
+      while (pendingValue !== null) {
+        const next = pendingValue;
+        pendingValue = null;
+        await onSave(next);
+      }
     } finally {
       saving = false;
+      if (pendingValue !== null) void save(pendingValue);
     }
   }
 
@@ -107,14 +117,69 @@
     );
     void save(next.join(", "));
   }
+
+  async function copyValue(event: MouseEvent) {
+    const button = event.currentTarget as HTMLButtonElement;
+    const input = button.parentElement?.querySelector("input") as HTMLInputElement | null;
+    const value = input ? input.value : cell.value;
+    if (!value) {
+      showToast("error", "Teks kosong.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      showToast("success", "Teks disalin.");
+    } catch {
+      showToast("error", "Gagal menyalin teks.");
+    }
+  }
 </script>
 
 {#if field.fieldType === "str"}
-  <input
-    class="cell-input"
-    value={cell.value}
-    onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
-  />
+  <div class="cell-input-row">
+    <input
+      class="cell-input"
+      value={cell.value}
+      onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
+    />
+    <button
+      type="button"
+      class="btn ghost small cell-copy-btn"
+      title="Copy teks"
+      aria-label={`Copy ${field.name}`}
+      onclick={copyValue}
+    >
+      Copy
+    </button>
+  </div>
+{:else if field.fieldType === "password"}
+  <div class="cell-input-row">
+    <input
+      class="cell-input"
+      type={passwordVisible ? "text" : "password"}
+      autocomplete="off"
+      value={cell.value}
+      onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
+    />
+    <button
+      type="button"
+      class="btn ghost small cell-copy-btn icon-btn"
+      title={passwordVisible ? "Sembunyikan password" : "Tampilkan password"}
+      aria-label={passwordVisible ? `Sembunyikan ${field.name}` : `Tampilkan ${field.name}`}
+      onclick={() => (passwordVisible = !passwordVisible)}
+    >
+      <PasswordEyeIcon visible={passwordVisible} />
+    </button>
+    <button
+      type="button"
+      class="btn ghost small cell-copy-btn"
+      title="Copy password"
+      aria-label={`Copy ${field.name}`}
+      onclick={copyValue}
+    >
+      Copy
+    </button>
+  </div>
 {:else if field.fieldType === "angka"}
   <input
     class="cell-input"

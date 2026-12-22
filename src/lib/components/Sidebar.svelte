@@ -13,7 +13,11 @@
       label: "Profil",
       icon: "M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z",
     },
-    { href: "/attributes", label: "Atribut", icon: "M4 6h16M4 12h16M4 18h10" },
+    {
+      href: "/cloud",
+      label: "Cloud",
+      icon: "M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 10a4 4 0 0 0 1 8z",
+    },
   ];
 
   let collapsed = $state(false);
