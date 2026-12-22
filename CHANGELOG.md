@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/PradhiptaBagaskara/swaloka-profiles/compare/v0.3.0...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* cloud-first studio workflow and desktop sync overhaul ([e48bfd0](https://github.com/PradhiptaBagaskara/swaloka-profiles/commit/e48bfd0dae6b5bc2d20f7a45cbef4dff4b40856b))
+
 ## [0.3.0](https://github.com/PradhiptaBagaskara/swaloka-profiles/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
