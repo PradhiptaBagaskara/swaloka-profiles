@@ -2,8 +2,8 @@ use crate::chrome;
 use crate::commands::AppState;
 use crate::db;
 use crate::models::{
-    ChannelCell, ChannelRow, CloudCatalogPreview, CloudCatalogProfile, CloudImportResult,
-    CloudMigrationResult, CloudSelector, CloudStatus, CloudSyncResult, KvField, KvFieldOption,
+    ChannelCell, ChannelRow, CloudCatalogChannelRow, CloudCatalogPreview, CloudCatalogProfile,
+    CloudImportResult, CloudMigrationResult, CloudSelector, CloudStatus, CloudSyncResult, KvField, KvFieldOption,
     LocalMigrationOverview, LocalProfileMigrationItem, ProfileCardField, ProfileDetail,
     ProfileFieldValue, ProfileSummary,
 };
@@ -238,6 +238,7 @@ struct SyncMeta {
     studio_email: Option<String>,
     operator_label: String,
     last_revision: i64,
+    write_revision: i64,
     last_sync_at: Option<i64>,
     definitions_revision: i64,
 }
@@ -273,7 +274,7 @@ fn load_meta(conn: &Connection) -> Result<SyncMeta, String> {
     ensure_meta(conn)?;
     conn.query_row(
         "SELECT server_url, studio_email, operator_label, last_revision, last_sync_at,
-                definitions_revision
+                definitions_revision, write_revision
          FROM sync_meta WHERE id = 1",
         [],
         |row| {
@@ -284,10 +285,45 @@ fn load_meta(conn: &Connection) -> Result<SyncMeta, String> {
                 last_revision: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 last_sync_at: row.get(4)?,
                 definitions_revision: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                write_revision: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
             })
         },
     )
     .map_err(|e| e.to_string())
+}
+
+fn write_base_revision(meta: &SyncMeta) -> i64 {
+    meta.last_revision.max(meta.write_revision)
+}
+
+fn response_revision(response: &Value) -> Option<i64> {
+    response
+        .get("revision")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            response
+                .get("revision")
+                .and_then(Value::as_str)
+                .and_then(|raw| raw.parse::<i64>().ok())
+        })
+}
+
+fn record_write_response(conn: &Connection, response: &Value) -> Result<(), String> {
+    let Some(revision) = response_revision(response) else {
+        return Ok(());
+    };
+    ensure_meta(conn)?;
+    conn.execute(
+        "UPDATE sync_meta
+         SET write_revision = CASE
+             WHEN write_revision < ?1 THEN ?1
+             ELSE write_revision
+         END
+         WHERE id = 1",
+        params![revision],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn update_meta(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<(), String> {
@@ -1726,6 +1762,14 @@ fn preview_from_catalog(
 ) -> Result<CloudCatalogPreview, String> {
     let revision = catalog.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let profile_fields = catalog_fields_for_scope(catalog, "profile", 1, &["pengelola"]);
+    let channel_fields = catalog_fields_for_scope(
+        catalog,
+        "channel",
+        10_001,
+        &["nama channel", "channel_name", "channel name", "url"],
+    );
+    let mut all_fields = profile_fields.clone();
+    all_fields.extend(channel_fields.iter().cloned());
     let profiles = catalog
         .get("profiles")
         .and_then(Value::as_array)
@@ -1768,11 +1812,31 @@ fn preview_from_catalog(
             .filter(|value| !value.trim().is_empty())
             .or_else(|| value_as_str(profile, "normalized_email"))
             .map(str::to_string);
-        let channel_count = profile
+        let raw_rows = profile
             .get("channel_rows")
             .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let channel_rows: Vec<CloudCatalogChannelRow> = raw_rows
+            .iter()
+            .map(|row| CloudCatalogChannelRow {
+                cloud_id: value_as_str(row, "cloud_id").unwrap_or("").to_string(),
+                name: value_as_str(row, "name").unwrap_or("").to_string(),
+                url: value_as_str(row, "url").unwrap_or("").to_string(),
+                position: row.get("position").and_then(Value::as_i64).unwrap_or(0),
+                attributes: row
+                    .get("attributes")
+                    .and_then(Value::as_object)
+                    .map(|map| {
+                        map.iter()
+                            .map(|(key, value)| (key.clone(), json_value_to_local_string(value)))
+                            .filter(|(_, value)| !local_text_is_empty(value))
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let channel_count = channel_rows.len();
         let attributes = profile_attributes_map(profile);
         let card_fields = card_fields_for_cloud_profile(&profile_fields, &attributes);
         out.push(CloudCatalogProfile {
@@ -1786,6 +1850,7 @@ fn preview_from_catalog(
             channel_count,
             attributes,
             card_fields,
+            channel_rows,
         });
     }
     let total = out.len();
@@ -1794,7 +1859,7 @@ fn preview_from_catalog(
         total,
         matched_local,
         cloud_only: total - matched_local,
-        fields: profile_fields,
+        fields: all_fields,
         profiles: out,
     })
 }
@@ -2452,6 +2517,10 @@ fn apply_pull_response(
     tx.execute(
         "UPDATE sync_meta
          SET last_revision = ?1,
+             write_revision = CASE
+                 WHEN write_revision < ?1 THEN ?1
+                 ELSE write_revision
+             END,
              last_sync_at = ?2,
              definitions_revision = CASE
                  WHEN ?3 IS NOT NULL AND ?3 > definitions_revision THEN ?3
@@ -2531,10 +2600,11 @@ async fn flush_pending_profile_metadata_locked(state: &AppState) -> Result<usize
         let (base, device_id, base_revision, operator_label) = {
             let conn = lock_db(state)?;
             let meta = load_meta(&conn)?;
+            let base_revision = write_base_revision(&meta);
             (
                 meta.server_url,
                 resolve_device_id(&conn),
-                meta.last_revision,
+                base_revision,
                 meta.operator_label,
             )
         };
@@ -2560,7 +2630,7 @@ async fn flush_pending_profile_metadata_locked(state: &AppState) -> Result<usize
             continue;
         }
         let path = format!("/api/v1/studio-sync/profiles/{cloud_profile_id}/");
-        api_request(
+        let raw = api_request(
             &base,
             &device_id,
             Method::PATCH,
@@ -2570,9 +2640,9 @@ async fn flush_pending_profile_metadata_locked(state: &AppState) -> Result<usize
             true,
         )
         .await?;
-        pull_cache_delta(state, base_revision, true).await?;
         {
             let conn = lock_db(state)?;
+            record_write_response(&conn, &raw)?;
             conn.execute(
                 "DELETE FROM pending_profile_metadata WHERE profile_id = ?1",
                 params![local_id],
@@ -2902,11 +2972,12 @@ async fn remote_attribute_patch(
             .map_err(|e| e.to_string())?
             .filter(|value: &String| !value.trim().is_empty());
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_id,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -2935,8 +3006,13 @@ async fn remote_attribute_patch(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
-    Ok(raw.get("attribute").cloned())
+    let attribute = raw.get("attribute").cloned();
+    let conn = lock_db(state)?;
+    record_write_response(&conn, &raw)?;
+    if let Some(attribute) = attribute.as_ref() {
+        ensure_local_field_from_server(&conn, attribute, true)?;
+    }
+    Ok(attribute)
 }
 
 pub async fn remote_create_attribute(
@@ -2956,11 +3032,12 @@ pub async fn remote_create_attribute(
             )
             .map_err(|e| e.to_string())?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             position,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -2982,7 +3059,7 @@ pub async fn remote_create_attribute(
         "base_revision": base_revision,
         "operator_label": operator_label,
     });
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::POST,
@@ -2992,8 +3069,11 @@ pub async fn remote_create_attribute(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
     let conn = lock_db(state)?;
+    record_write_response(&conn, &raw)?;
+    if let Some(attribute) = raw.get("attribute") {
+        ensure_local_field_from_server(&conn, attribute, true)?;
+    }
     let fields = db::list_kv_fields_for_scope(&conn, Some(scope))?;
     let normalized = normalize_name(name);
     fields
@@ -3025,11 +3105,12 @@ pub async fn remote_delete_attribute(state: &AppState, field_id: i64) -> Result<
             .map_err(|e| e.to_string())?
             .filter(|value: &String| !value.trim().is_empty());
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_id,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3043,7 +3124,7 @@ pub async fn remote_delete_attribute(state: &AppState, field_id: i64) -> Result<
         "operator_label": operator_label,
     });
     let path = format!("/api/v1/studio-sync/attributes/{cloud_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::DELETE,
@@ -3053,7 +3134,12 @@ pub async fn remote_delete_attribute(state: &AppState, field_id: i64) -> Result<
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    let conn = lock_db(state)?;
+    record_write_response(&conn, &raw)?;
+    apply_tombstone(
+        &conn,
+        &json!({"entity_type": "attribute", "cloud_id": cloud_id}),
+    )?;
     Ok(())
 }
 
@@ -3150,13 +3236,14 @@ pub async fn remote_set_profile_value(
             .optional()
             .map_err(|e| e.to_string())?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_profile_id,
             cloud_attr_id.filter(|value| !value.trim().is_empty()),
             normalized,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3173,10 +3260,10 @@ pub async fn remote_set_profile_value(
     let body = json!({
         "base_revision": base_revision,
         "operator_label": operator_label,
-        "attributes": { cloud_attr_id: normalized.unwrap_or_default() },
+        "attributes": { cloud_attr_id: normalized.clone().unwrap_or_default() },
     });
     let path = format!("/api/v1/studio-sync/profiles/{cloud_profile_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::PATCH,
@@ -3186,7 +3273,28 @@ pub async fn remote_set_profile_value(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+        match normalized {
+            Some(value) => {
+                conn.execute(
+                    "INSERT INTO profile_field_values (profile_id, field_id, value)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(profile_id, field_id) DO UPDATE SET value = excluded.value",
+                    params![profile_id, field_id, value],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM profile_field_values WHERE profile_id = ?1 AND field_id = ?2",
+                    params![profile_id, field_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3209,11 +3317,12 @@ pub async fn remote_set_profile_pengelola(
             .flatten()
             .filter(|value: &String| !value.trim().is_empty());
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_profile_id,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3234,13 +3343,14 @@ pub async fn remote_set_profile_pengelola(
         }
         out
     };
+    let names_json = serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
     let body = json!({
         "base_revision": base_revision,
         "operator_label": operator_label,
         "pengelola": names,
     });
     let path = format!("/api/v1/studio-sync/profiles/{cloud_profile_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::PATCH,
@@ -3250,7 +3360,15 @@ pub async fn remote_set_profile_pengelola(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+        conn.execute(
+            "UPDATE profiles SET pengelola = ?2 WHERE id = ?1",
+            params![profile_id, names_json],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3282,13 +3400,14 @@ pub async fn remote_set_channel_cell(
             .optional()
             .map_err(|e| e.to_string())?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_row_id.filter(|value| !value.trim().is_empty()),
             cloud_attr_id.filter(|value| !value.trim().is_empty()),
             normalized,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3305,10 +3424,10 @@ pub async fn remote_set_channel_cell(
     let body = json!({
         "base_revision": base_revision,
         "operator_label": operator_label,
-        "attributes": { cloud_attr_id: normalized.unwrap_or_default() },
+        "attributes": { cloud_attr_id: normalized.clone().unwrap_or_default() },
     });
     let path = format!("/api/v1/studio-sync/channel-rows/{cloud_row_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::PATCH,
@@ -3318,7 +3437,28 @@ pub async fn remote_set_channel_cell(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+        match normalized {
+            Some(value) => {
+                conn.execute(
+                    "INSERT INTO channel_row_values (row_id, field_id, value)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(row_id, field_id) DO UPDATE SET value = excluded.value",
+                    params![row_id, field_id, value],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM channel_row_values WHERE row_id = ?1 AND field_id = ?2",
+                    params![row_id, field_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3341,11 +3481,12 @@ async fn remote_update_channel_row_field(
             .map_err(|e| e.to_string())?
             .filter(|value: &String| !value.trim().is_empty());
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_row_id,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3354,12 +3495,17 @@ async fn remote_update_channel_row_field(
     if base.trim().is_empty() || access_token().is_err() {
         return Err("Mode offline/read-only: login SSO dan koneksi internet diperlukan untuk mengubah channel.".to_string());
     }
+    let stored_value = if field == "url" {
+        value.trim().chars().take(500).collect::<String>()
+    } else {
+        value.trim().to_string()
+    };
     let mut body = Map::new();
     body.insert("base_revision".to_string(), json!(base_revision));
     body.insert("operator_label".to_string(), json!(operator_label));
-    body.insert(field.to_string(), json!(value.trim()));
+    body.insert(field.to_string(), json!(stored_value));
     let path = format!("/api/v1/studio-sync/channel-rows/{cloud_row_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::PATCH,
@@ -3369,7 +3515,30 @@ async fn remote_update_channel_row_field(
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+        let row_entity = raw.get("channel_row");
+        if field == "url" {
+            let stored = value_as_str(row_entity.unwrap_or(&Value::Null), "url")
+                .map(str::to_string)
+                .unwrap_or_else(|| value.trim().chars().take(500).collect::<String>());
+            conn.execute(
+                "UPDATE channel_rows SET url = ?2, sync_state = 'synced' WHERE id = ?1",
+                params![row_id, stored],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let stored = value_as_str(row_entity.unwrap_or(&Value::Null), "name")
+                .map(str::to_string)
+                .unwrap_or_else(|| value.trim().to_string());
+            conn.execute(
+                "UPDATE channel_rows SET name = ?2, sync_state = 'synced' WHERE id = ?1",
+                params![row_id, stored],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -3406,13 +3575,14 @@ pub async fn remote_add_channel_row(
             )
             .map_err(|e| e.to_string())?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_profile_id,
             format!("Channel {}", position + 1),
             position,
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3440,34 +3610,66 @@ pub async fn remote_add_channel_row(
         true,
     )
     .await?;
-    let cloud_row_id = raw
-        .get("channel_row")
-        .and_then(|item| value_as_str(item, "cloud_id"))
+    let row_entity = raw.get("channel_row").cloned().unwrap_or(Value::Null);
+    let created_revision = response_revision(&raw).unwrap_or(base_revision);
+    let cloud_row_id = value_as_str(&row_entity, "cloud_id")
         .unwrap_or("")
         .to_string();
-    let (_, _) = pull_cache_delta(state, base_revision, true).await?;
+    let created_name = value_as_str(&row_entity, "name")
+        .map(str::to_string)
+        .unwrap_or(name);
+    let created_url = value_as_str(&row_entity, "url")
+        .map(str::to_string)
+        .unwrap_or_default();
     let conn = lock_db(state)?;
-    let local_row_id: Option<i64> = if cloud_row_id.is_empty() {
-        None
-    } else {
-        conn.query_row(
-            "SELECT row_id FROM sync_channel_row_map WHERE cloud_row_id = ?1",
-            params![cloud_row_id],
-            |row| row.get(0),
+    record_write_response(&conn, &raw)?;
+    conn.execute(
+        "INSERT INTO channel_rows (profile_id, position, name, url, sync_state)
+         VALUES (?1, ?2, ?3, ?4, 'synced')",
+        params![profile_id, position, created_name, created_url],
+    )
+    .map_err(|e| e.to_string())?;
+    let local_row_id = conn.last_insert_rowid();
+    if !cloud_row_id.is_empty() {
+        conn.execute(
+            "INSERT INTO sync_channel_row_map (row_id, cloud_row_id, cloud_profile_id, synced_revision)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(row_id) DO UPDATE SET cloud_row_id = excluded.cloud_row_id,
+                 cloud_profile_id = excluded.cloud_profile_id",
+            params![local_row_id, cloud_row_id, cloud_profile_id, created_revision],
         )
-        .optional()
-        .map_err(|e| e.to_string())?
-    };
-    let detail = db::get_profile(&conn, profile_id)?;
-    if let Some(row_id) = local_row_id {
-        if let Some(row) = detail.channel_rows.iter().find(|row| row.id == row_id).cloned() {
-            return Ok(row);
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(attributes) = row_entity.get("attributes").and_then(Value::as_object) {
+        for (attr_cloud_id, value) in attributes {
+            let field_id: Option<i64> = conn
+                .query_row(
+                    "SELECT m.field_id FROM sync_field_map m JOIN kv_fields f ON f.id = m.field_id
+                     WHERE m.cloud_id = ?1 AND f.scope = 'channel'",
+                    params![attr_cloud_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(field_id) = field_id {
+                let text = json_value_to_local_string(value);
+                if !local_text_is_empty(&text) {
+                    conn.execute(
+                        "INSERT INTO channel_row_values (row_id, field_id, value)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(row_id, field_id) DO UPDATE SET value = excluded.value",
+                        params![local_row_id, field_id, text],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
         }
     }
+    let detail = db::get_profile(&conn, profile_id)?;
     detail
         .channel_rows
         .into_iter()
-        .max_by_key(|row| row.id)
+        .find(|row| row.id == local_row_id)
         .ok_or_else(|| "Baris channel baru tidak ditemukan di cache.".to_string())
 }
 
@@ -3484,11 +3686,12 @@ pub async fn remote_delete_channel_row(state: &AppState, row_id: i64) -> Result<
             .optional()
             .map_err(|e| e.to_string())?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
             cloud_row_id.filter(|value| !value.trim().is_empty()),
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3502,7 +3705,7 @@ pub async fn remote_delete_channel_row(state: &AppState, row_id: i64) -> Result<
         "operator_label": operator_label,
     });
     let path = format!("/api/v1/studio-sync/channel-rows/{cloud_row_id}/");
-    api_request(
+    let raw = api_request(
         &base,
         &device_id,
         Method::DELETE,
@@ -3512,7 +3715,17 @@ pub async fn remote_delete_channel_row(state: &AppState, row_id: i64) -> Result<
         true,
     )
     .await?;
-    pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+        conn.execute(
+            "DELETE FROM sync_channel_row_map WHERE row_id = ?1",
+            params![row_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM channel_rows WHERE id = ?1", params![row_id])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3526,10 +3739,11 @@ async fn cloud_write_request(
     let (base, device_id, base_revision, operator_label) = {
         let conn = lock_db(state)?;
         let meta = load_meta(&conn)?;
+        let base_revision = write_base_revision(&meta);
         (
             meta.server_url,
             resolve_device_id(&conn),
-            meta.last_revision,
+            base_revision,
             meta.operator_label,
         )
     };
@@ -3554,7 +3768,10 @@ async fn cloud_write_request(
         true,
     )
     .await?;
-    let _ = pull_cache_delta(state, base_revision, true).await?;
+    {
+        let conn = lock_db(state)?;
+        record_write_response(&conn, &raw)?;
+    }
     Ok(raw)
 }
 
@@ -3659,7 +3876,7 @@ pub async fn cloud_add_channel_row(
     state: State<'_, AppState>,
     cloud_profile_id: String,
     position: Option<i64>,
-) -> Result<(), String> {
+) -> Result<CloudCatalogChannelRow, String> {
     let profile_id = parse_cloud_id(&cloud_profile_id, "Profil cloud")?;
     let position = position.unwrap_or(0);
     let mut body = Map::new();
@@ -3668,14 +3885,31 @@ pub async fn cloud_add_channel_row(
     body.insert("url".to_string(), json!(""));
     body.insert("position".to_string(), json!(position));
     body.insert("attributes".to_string(), json!({}));
-    cloud_write_request(
+    let raw = cloud_write_request(
         &state,
         Method::POST,
         "/api/v1/studio-sync/channel-rows/",
         body,
     )
     .await?;
-    Ok(())
+    let row = raw.get("channel_row").cloned().unwrap_or(Value::Null);
+    let attributes = row
+        .get("attributes")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), json_value_to_local_string(value)))
+                .filter(|(_, value)| !local_text_is_empty(value))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    Ok(CloudCatalogChannelRow {
+        cloud_id: value_as_str(&row, "cloud_id").unwrap_or("").to_string(),
+        name: value_as_str(&row, "name").unwrap_or("").to_string(),
+        url: value_as_str(&row, "url").unwrap_or("").to_string(),
+        position: row.get("position").and_then(Value::as_i64).unwrap_or(position),
+        attributes,
+    })
 }
 
 #[tauri::command]
@@ -3707,6 +3941,24 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         db::init_schema(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn write_response_advances_write_cursor_without_moving_pull_cursor() {
+        let conn = make_conn();
+        let meta = load_meta(&conn).unwrap();
+        assert_eq!(write_base_revision(&meta), 0);
+
+        record_write_response(&conn, &json!({"revision": 5})).unwrap();
+        let meta = load_meta(&conn).unwrap();
+        assert_eq!(meta.last_revision, 0);
+        assert_eq!(meta.write_revision, 5);
+        assert_eq!(write_base_revision(&meta), 5);
+
+        record_write_response(&conn, &json!({"revision": 3})).unwrap();
+        let meta = load_meta(&conn).unwrap();
+        assert_eq!(meta.write_revision, 5);
+        assert_eq!(write_base_revision(&meta), 5);
     }
 
     #[test]
@@ -3772,6 +4024,7 @@ mod tests {
         assert!(column_exists_for_test(&conn, "channel_rows", "sync_state"));
         assert!(column_exists_for_test(&conn, "sync_meta", "device_id"));
         assert!(column_exists_for_test(&conn, "sync_meta", "definitions_revision"));
+        assert!(column_exists_for_test(&conn, "sync_meta", "write_revision"));
     }
 
     fn column_exists_for_test(conn: &Connection, table: &str, column: &str) -> bool {
@@ -3834,9 +4087,13 @@ mod tests {
             }]
         });
         let preview = preview_from_catalog(&conn, &catalog, std::path::Path::new("/tmp")).unwrap();
-        assert_eq!(preview.fields.len(), 2);
+        assert_eq!(preview.fields.len(), 3);
         assert!(preview.fields.iter().all(|field| field.cloud_id.is_some()));
+        assert!(preview.fields.iter().any(|field| field.scope == "channel"));
         let profile = &preview.profiles[0];
+        assert_eq!(profile.channel_rows.len(), 1);
+        assert_eq!(profile.channel_rows[0].name, "Channel 1");
+        assert_eq!(profile.channel_rows[0].attributes.get(&channel_attr.to_string()).map(String::as_str), Some("40"));
         assert_eq!(profile.attributes.get(&status_cloud.to_string()).map(String::as_str), Some("A"));
         assert_eq!(profile.card_fields.len(), 2);
         assert_eq!(profile.card_fields[1].value, "Nokia");

@@ -57,10 +57,14 @@
       if (document.visibilityState === "visible") void runAutoSync();
     };
     const startupTimer = setTimeout(() => void runAutoSync(), 1200);
+    const idleTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void runAutoSync();
+    }, 60_000);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       clearTimeout(startupTimer);
+      clearInterval(idleTimer);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };

@@ -3,6 +3,7 @@ import type {
   AppInfo,
   AttributeScope,
   ChromeProfileCandidate,
+  CloudCatalogChannelRow,
   CloudCatalogPreview,
   CloudImportResult,
   CloudMigrationResult,
@@ -142,9 +143,8 @@ export const api = {
   cloudSetChannelUrl: async (cloudRowId: string, value: string) => {
     await invoke<void>("cloud_set_channel_url", { cloudRowId, value });
   },
-  cloudAddChannelRow: async (cloudProfileId: string, position: number) => {
-    await invoke<void>("cloud_add_channel_row", { cloudProfileId, position });
-  },
+  cloudAddChannelRow: (cloudProfileId: string, position: number) =>
+    invoke<CloudCatalogChannelRow>("cloud_add_channel_row", { cloudProfileId, position }),
   cloudDeleteChannelRow: async (cloudRowId: string) => {
     await invoke<void>("cloud_delete_channel_row", { cloudRowId });
   },

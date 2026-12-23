@@ -57,6 +57,19 @@
     return [text];
   }
 
+  function cloudFieldValuesForProfile(
+    profile: CloudCatalogProfile,
+    field: KvField,
+  ): string[] {
+    if (!field.cloudId) return [];
+    if (field.scope === "channel") {
+      return profile.channelRows.flatMap((row) =>
+        cloudFieldValues(field, row.attributes[field.cloudId!] ?? ""),
+      );
+    }
+    return cloudFieldValues(field, profile.attributes[field.cloudId] ?? "");
+  }
+
   let cloudFacets = $derived.by(() => {
     const profiles = catalogPreview?.profiles ?? [];
     const facets: FilterFacet[] = [];
@@ -87,60 +100,133 @@
     for (const field of cloudFields) {
       if (!field.showInFilter || !field.cloudId) continue;
       const counts = new Map<string, { value: string; count: number }>();
+      const optionTypes = field.fieldType === "option" ||
+        field.fieldType === "multioption" || field.fieldType === "label";
+      if (optionTypes) {
+        for (const option of field.options) {
+          const key = option.name.toLowerCase();
+          if (!counts.has(key)) counts.set(key, { value: option.name, count: 0 });
+        }
+      }
       for (const profile of profiles) {
-        const values = cloudFieldValues(field, profile.attributes[field.cloudId] ?? "");
+        const values = cloudFieldValuesForProfile(profile, field);
         const seen = new Set<string>();
         for (const value of values) {
           const key = value.toLowerCase();
           if (!value || seen.has(key)) continue;
           seen.add(key);
+          if (optionTypes && !counts.has(key)) continue;
           const existing = counts.get(key);
           if (existing) existing.count += 1;
           else counts.set(key, { value, count: 1 });
         }
       }
-      if (counts.size > 0) {
-        facets.push({
-          fieldId: field.id,
-          fieldName: field.name,
-          fieldType: field.fieldType,
-          scope: field.scope,
-          values: [...counts.values()]
-            .sort((a, b) => a.value.localeCompare(b.value))
-            .map((item) => ({ value: item.value, profileCount: item.count })),
-        });
-      }
+      if (counts.size === 0) continue;
+      const values = optionTypes
+        ? [...counts.values()]
+        : [...counts.values()].sort((a, b) => a.value.localeCompare(b.value));
+      facets.push({
+        fieldId: field.id,
+        fieldName: field.name,
+        fieldType: field.fieldType,
+        scope: field.scope,
+        values: values.map((item) => ({ value: item.value, profileCount: item.count })),
+      });
     }
     return facets;
   });
 
-  function cloudProfileValues(profile: CloudCatalogProfile, fieldId: number): string[] {
-    if (fieldId === -1) return profile.pengelola;
-    const field = cloudFields.find((item) => item.id === fieldId);
-    if (!field?.cloudId) return [];
-    return cloudFieldValues(field, profile.attributes[field.cloudId] ?? "");
+  function cloudProfileHaystack(profile: CloudCatalogProfile): string {
+    const parts: string[] = [
+      profile.name,
+      profile.email ?? "",
+      profile.accountKey,
+      profile.pengelola.join(" "),
+    ];
+    for (const field of cloudFields) {
+      if (!field.cloudId) continue;
+      if (field.scope === "profile") {
+        const raw = (profile.attributes[field.cloudId] ?? "").trim();
+        if (raw) parts.push(field.name, raw);
+      }
+    }
+    for (const row of profile.channelRows) {
+      parts.push(row.name, row.url);
+      for (const field of cloudFields) {
+        if (field.scope !== "channel" || !field.cloudId) continue;
+        const raw = (row.attributes[field.cloudId] ?? "").trim();
+        if (raw) parts.push(field.name, raw);
+      }
+    }
+    return parts.join(" ").toLowerCase();
+  }
+
+  function parseCloudFilterValues(raw: string, field: KvField): string[] {
+    return cloudFieldValues(field, raw).map((value) => value.toLowerCase());
+  }
+
+  function groupedSelections(): Map<number, string[]> {
+    const grouped = new Map<number, string[]>();
+    for (const selection of cloudListState.selectedFilters) {
+      const list = grouped.get(selection.fieldId) ?? [];
+      list.push(selection.value.toLowerCase());
+      grouped.set(selection.fieldId, list);
+    }
+    return grouped;
   }
 
   function cloudProfileMatches(profile: CloudCatalogProfile): boolean {
-    const q = cloudListState.searchQuery.trim().toLowerCase();
-    if (q) {
-      const haystack = [
-        profile.name,
-        profile.email ?? "",
-        profile.accountKey,
-        profile.pengelola.join(" "),
-        ...profile.cardFields.map((item) => `${item.name} ${item.value}`),
-        ...Object.values(profile.attributes),
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!haystack.includes(q)) return false;
+    const tokens = cloudListState.searchQuery
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (tokens.length > 0) {
+      const haystack = cloudProfileHaystack(profile);
+      if (!tokens.every((token) => haystack.includes(token))) return false;
     }
-    for (const selection of cloudListState.selectedFilters) {
-      const values = cloudProfileValues(profile, selection.fieldId).map((item) =>
-        item.toLowerCase(),
+    const grouped = groupedSelections();
+    const profileFieldIds: number[] = [];
+    const channelFieldIds: number[] = [];
+    for (const fieldId of grouped.keys()) {
+      if (fieldId === -1) {
+        profileFieldIds.push(fieldId);
+        continue;
+      }
+      const field = cloudFields.find((item) => item.id === fieldId);
+      if (!field) continue;
+      if (field.scope === "channel") channelFieldIds.push(fieldId);
+      else profileFieldIds.push(fieldId);
+    }
+    for (const fieldId of profileFieldIds) {
+      const selected = grouped.get(fieldId) ?? [];
+      if (fieldId === -1) {
+        const values = profile.pengelola.map((name) => name.toLowerCase());
+        if (!selected.some((value) => values.includes(value))) return false;
+        continue;
+      }
+      const field = cloudFields.find((item) => item.id === fieldId);
+      if (!field?.cloudId) return false;
+      const values = parseCloudFilterValues(
+        profile.attributes[field.cloudId] ?? "",
+        field,
       );
-      if (!values.includes(selection.value.toLowerCase())) return false;
+      if (!selected.some((value) => values.includes(value))) return false;
+    }
+    if (channelFieldIds.length > 0) {
+      const rowMatches = profile.channelRows.some((row) =>
+        channelFieldIds.every((fieldId) => {
+          const field = cloudFields.find((item) => item.id === fieldId);
+          if (!field?.cloudId) return false;
+          const selected = grouped.get(fieldId) ?? [];
+          const values = parseCloudFilterValues(
+            row.attributes[field.cloudId] ?? "",
+            field,
+          );
+          return selected.some((value) => values.includes(value));
+        }),
+      );
+      if (!rowMatches) return false;
     }
     return true;
   }
@@ -224,9 +310,15 @@
     void loadStatus(true);
     const onFocus = () => void loadStatus(false);
     const onCloudSync = () => void loadStatus(false);
+    const idleTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !busy && !catalogLoading) {
+        void loadStatus(false);
+      }
+    }, 60_000);
     window.addEventListener("focus", onFocus);
     window.addEventListener("swaloka:cloud-synced", onCloudSync);
     return () => {
+      window.clearInterval(idleTimer);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("swaloka:cloud-synced", onCloudSync);
     };

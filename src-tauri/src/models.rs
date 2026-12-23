@@ -186,6 +186,16 @@ pub struct CloudSelector {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CloudCatalogChannelRow {
+    pub cloud_id: String,
+    pub name: String,
+    pub url: String,
+    pub position: i64,
+    pub attributes: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudCatalogProfile {
     pub cloud_id: String,
     pub name: String,
@@ -197,6 +207,7 @@ pub struct CloudCatalogProfile {
     pub channel_count: usize,
     pub attributes: std::collections::HashMap<String, String>,
     pub card_fields: Vec<ProfileCardField>,
+    pub channel_rows: Vec<CloudCatalogChannelRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]

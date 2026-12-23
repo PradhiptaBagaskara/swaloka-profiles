@@ -28,6 +28,7 @@
   import { showToast } from "$lib/toast.svelte";
   import { FIELD_TYPE_LABELS } from "$lib/types";
   import type {
+    ChannelRow,
     LocalProfileMigrationItem,
     ProfileDetail,
     ProfileFieldValue,
@@ -244,10 +245,20 @@
         }
       }, 150);
     };
+    const idleTimer = window.setInterval(() => {
+      if (
+        document.visibilityState === "visible" &&
+        savingCount === 0 &&
+        !isEditingField()
+      ) {
+        void reload(false);
+      }
+    }, 60_000);
     window.addEventListener("focus", refreshOnFocus);
     window.addEventListener("swaloka:cloud-synced", refreshOnCloudSync);
     document.addEventListener("focusout", flushPendingOnBlur);
     return () => {
+      window.clearInterval(idleTimer);
       window.removeEventListener("focus", refreshOnFocus);
       window.removeEventListener("swaloka:cloud-synced", refreshOnCloudSync);
       document.removeEventListener("focusout", flushPendingOnBlur);
@@ -447,21 +458,62 @@
   }
 
   async function addCurrentChannelRow() {
+    if (!detail) return;
+    const position = detail.channelRows.length;
+    const tempId = -Date.now();
+    const tempRow: ChannelRow = {
+      id: tempId,
+      name: `Channel ${position + 1}`,
+      url: "",
+      position,
+      attributes: detail.channelFields.map((field) => ({
+        fieldId: field.id,
+        value: "",
+        cloudId: field.cloudId,
+      })),
+    };
+    detail.channelRows = [...detail.channelRows, tempRow];
     try {
       await trackedSave(async () => {
         if (isCloudMode) {
-          await api.cloudAddChannelRow(profileId, detail?.channelRows.length ?? 0);
+          const created = await api.cloudAddChannelRow(profileId, position);
+          if (!detail) return;
+          const createdRow: ChannelRow = {
+            id: tempId,
+            cloudId: created.cloudId,
+            name: created.name || tempRow.name,
+            url: created.url || "",
+            position: created.position ?? position,
+            attributes: detail.channelFields.map((field) => ({
+              fieldId: field.id,
+              cloudId: field.cloudId,
+              value: field.cloudId ? created.attributes[field.cloudId] ?? "" : "",
+            })),
+          };
+          detail.channelRows = detail.channelRows.map((row) =>
+            row.id === tempId ? createdRow : row,
+          );
         } else {
-          await api.addChannelRow(profileId);
+          const created = await api.addChannelRow(profileId);
+          if (!detail) return;
+          detail.channelRows = detail.channelRows.map((row) =>
+            row.id === tempId ? created : row,
+          );
         }
       });
-      await reload(true);
     } catch (e) {
+      detail.channelRows = detail.channelRows.filter((row) => row.id !== tempId);
       showToast("error", errorMessage(e));
     }
   }
 
+  function channelRowReady(row: ChannelRow): boolean {
+    return isCloudMode ? Boolean(row.cloudId) : row.id > 0;
+  }
+
   async function deleteChannelRow(rowId: number) {
+    const rowToDelete = detail?.channelRows.find((item) => item.id === rowId);
+    if (!rowToDelete || !channelRowReady(rowToDelete)) return;
     const ok = await askConfirm({
       message: "Hapus channel ini beserta seluruh isinya?",
       confirmLabel: "Hapus",
@@ -477,7 +529,9 @@
           await api.deleteChannelRow(rowId);
         }
       });
-      await reload(true);
+      if (detail) {
+        detail.channelRows = detail.channelRows.filter((row) => row.id !== rowId);
+      }
     } catch (e) {
       showToast("error", errorMessage(e));
     }
@@ -492,6 +546,8 @@
   }
 
   async function saveChannelCell(rowId: number, fieldId: number, value: string) {
+    const targetRow = detail?.channelRows.find((item) => item.id === rowId);
+    if (!targetRow || !channelRowReady(targetRow)) return;
     setLocalChannelCell(rowId, fieldId, value);
     try {
       await trackedSave(async () => {
@@ -513,6 +569,8 @@
   }
 
   async function saveChannelName(rowId: number, current: string, value: string) {
+    const row = detail?.channelRows.find((item) => item.id === rowId);
+    if (!row || !channelRowReady(row)) return;
     const next = value.trim();
     if (next === current) return;
     if (!next) {
@@ -520,8 +578,7 @@
       await reload(true);
       return;
     }
-    const row = detail?.channelRows.find((item) => item.id === rowId);
-    if (row) row.name = next;
+    row.name = next;
     try {
       await trackedSave(async () => {
         if (isCloudMode) {
@@ -538,10 +595,11 @@
   }
 
   async function saveChannelUrl(rowId: number, current: string, value: string) {
+    const row = detail?.channelRows.find((item) => item.id === rowId);
+    if (!row || !channelRowReady(row)) return;
     const next = value.trim();
     if (next === current) return;
-    const row = detail?.channelRows.find((item) => item.id === rowId);
-    if (row) row.url = next;
+    row.url = next;
     try {
       await trackedSave(async () => {
         if (isCloudMode) {
@@ -870,6 +928,7 @@
                         <Input
                           class="cell-input channel-name-input"
                           value={row.name}
+                          disabled={!channelRowReady(row)}
                           aria-label={`Nama channel baris ${row.position + 1}`}
                           onchange={(e) => saveChannelName(row.id, row.name, e.currentTarget.value)}
                           onkeydown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
@@ -894,6 +953,7 @@
                           class="cell-input channel-url-input"
                           type="url"
                           value={row.url}
+                          disabled={!channelRowReady(row)}
                           placeholder="https://..."
                           aria-label={`URL channel baris ${row.position + 1}`}
                           onchange={(e) => saveChannelUrl(row.id, row.url, e.currentTarget.value)}
@@ -923,6 +983,7 @@
                         <TableCellEditor
                           {cell}
                           {field}
+                          disabled={!channelRowReady(row)}
                           onSave={(value) => saveChannelCell(row.id, field.id, value)}
                         />
                       </TableCell>
@@ -935,6 +996,7 @@
                         type="button"
                         title="Hapus channel"
                         aria-label="Hapus channel"
+                        disabled={!channelRowReady(row)}
                         onclick={() => deleteChannelRow(row.id)}
                       >
                         ×

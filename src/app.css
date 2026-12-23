@@ -1215,12 +1215,12 @@ button {
 }
 
 .detail-top {
-  max-width: 1000px;
+  max-width: 1320px;
   margin: 0 auto 12px;
 }
 
 .detail-page-card {
-  max-width: 1000px;
+  max-width: 1320px;
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);

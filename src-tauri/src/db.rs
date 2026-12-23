@@ -194,6 +194,7 @@ fn migrate_cloud_sync(conn: &Connection) -> Result<(), String> {
             studio_email TEXT,
             operator_label TEXT NOT NULL DEFAULT '',
             last_revision INTEGER NOT NULL DEFAULT 0,
+            write_revision INTEGER NOT NULL DEFAULT 0,
             last_sync_at INTEGER,
             device_id TEXT NOT NULL DEFAULT '',
             definitions_revision INTEGER NOT NULL DEFAULT 0
@@ -232,6 +233,12 @@ fn migrate_cloud_sync(conn: &Connection) -> Result<(), String> {
         "sync_meta",
         "definitions_revision",
         "definitions_revision INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "sync_meta",
+        "write_revision",
+        "write_revision INTEGER NOT NULL DEFAULT 0",
     )?;
     conn.execute_batch(
         "DROP INDEX IF EXISTS idx_profiles_gaia_id;

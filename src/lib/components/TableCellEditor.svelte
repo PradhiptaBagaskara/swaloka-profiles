@@ -6,10 +6,12 @@
   let {
     cell,
     field,
+    disabled = false,
     onSave,
   }: {
     cell: ChannelCell;
     field: KvField;
+    disabled?: boolean;
     onSave: (value: string) => Promise<void> | void;
   } = $props();
 
@@ -19,6 +21,7 @@
   let pendingValue: string | null = null;
 
   async function save(value: string) {
+    if (disabled) return;
     pendingValue = value;
     if (saving) return;
     saving = true;
@@ -140,6 +143,7 @@
     <input
       class="cell-input"
       value={cell.value}
+      disabled={disabled}
       onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
     />
     <button
@@ -156,6 +160,7 @@
   <div class="cell-input-row">
     <input
       class="cell-input"
+      disabled={disabled}
       type={passwordVisible ? "text" : "password"}
       autocomplete="off"
       value={cell.value}
@@ -183,6 +188,7 @@
 {:else if field.fieldType === "angka"}
   <input
     class="cell-input"
+    disabled={disabled}
     type="number"
     step="any"
     value={cell.value}
@@ -191,6 +197,7 @@
 {:else if field.fieldType === "date"}
   <input
     class="cell-input"
+    disabled={disabled}
     type="date"
     value={cell.value}
     onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
@@ -198,6 +205,7 @@
 {:else if field.fieldType === "datetime"}
   <input
     class="cell-input"
+    disabled={disabled}
     type="datetime-local"
     value={cell.value}
     onchange={(e) => save((e.currentTarget as HTMLInputElement).value)}
@@ -208,6 +216,7 @@
   {:else}
     <select
       class="cell-select"
+      disabled={disabled}
       value={cell.value}
       onchange={(e) => save((e.currentTarget as HTMLSelectElement).value)}
     >
@@ -226,6 +235,7 @@
         <button
           type="button"
           class="assign-chip"
+          disabled={disabled}
           class:active={parseList(cell.value).includes(option.name)}
           onclick={() => toggleMulti(option.name)}
         >
@@ -252,6 +262,7 @@
     {/each}
     <input
       class="tags-input-field"
+      disabled={disabled}
       placeholder={parseTags(cell.value).length === 0 ? "Tambah tag..." : ""}
       value={tagDraft}
       oninput={handleTagInput}

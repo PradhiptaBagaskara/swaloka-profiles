@@ -166,6 +166,14 @@ export interface CloudSelector {
   gmail: string[];
 }
 
+export interface CloudCatalogChannelRow {
+  cloudId: string;
+  name: string;
+  url: string;
+  position: number;
+  attributes: Record<string, string>;
+}
+
 export interface CloudCatalogProfile {
   cloudId: string;
   name: string;
@@ -177,6 +185,7 @@ export interface CloudCatalogProfile {
   channelCount: number;
   attributes: Record<string, string>;
   cardFields: ProfileCardField[];
+  channelRows: CloudCatalogChannelRow[];
 }
 
 export interface CloudCatalogPreview {
