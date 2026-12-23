@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/PradhiptaBagaskara/swaloka-profiles/compare/v0.4.0...v0.4.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* layout and table ([4a5da19](https://github.com/PradhiptaBagaskara/swaloka-profiles/commit/4a5da19fdb749799b421b86e7c4f88604077aad2))
+
 ## [0.4.0](https://github.com/PradhiptaBagaskara/swaloka-profiles/compare/v0.3.0...v0.4.0) (2026-12-22)
 
 

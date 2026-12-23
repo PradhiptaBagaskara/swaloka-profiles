@@ -1,6 +1,6 @@
 [package]
 name = "swaloka-profiles"
-version = "0.4.0" # x-release-please-version
+version = "0.4.1" # x-release-please-version
 description = "Desktop app untuk mengelola profile Chrome secara terisolasi"
 authors = ["Swaloka"]
 edition = "2024"
